@@ -76,5 +76,5 @@ fragment float4 gswefs(VertexOut const vbo [[ stage_in ]],
     float const v = field.sample(sampler(address::clamp_to_zero, filter::nearest), vbo.coord, 1).x;
     float const x = field.sample(sampler(address::clamp_to_zero, filter::nearest), vbo.coord, 2).x;
     float const w = 1 - max(0.0, min(1.0,  1 - u )) * max(0.0, min(1.0, 1 - abs(x)));
-    return float4(u, u, w, 1);
+    return float4(x, x, w, 1);
 }

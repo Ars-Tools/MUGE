@@ -14,7 +14,7 @@ public struct WaveEq2D {
         self.size = size
     }
 }
-extension WaveEq2D: MTLArtwork {
+extension WaveEq2D: MTXArtwork {
     public func callAsFunction(in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> (MTLTextureDescriptor, @Sendable (CFTimeInterval, any MTL4CommandBuffer) -> any MTLTexture) {
         let device = residency.device
         let compiler = try device.makeCompiler(descriptor: .init())

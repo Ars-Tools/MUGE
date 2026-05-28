@@ -53,6 +53,11 @@ let package = Package(
             name: "Procedural",
             dependencies: ["Artwork"],
             path: "Procedural/Sources"
+        ),
+        .target(
+            name: "Visualisation",
+            dependencies: ["Artwork"],
+            path: "Visualisation/Sources"
         )
     ]
 )
