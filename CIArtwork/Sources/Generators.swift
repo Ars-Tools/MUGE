@@ -5,7 +5,6 @@
 //  Created by Kota on 12/3/25.
 //
 @preconcurrency import CoreImage.CIFilterBuiltins
-@preconcurrency import protocol Combine.Publisher
 //public func noise() -> some CIArtwork {
 //    CIFilter.randomGenerator() as CIFilter
 //}

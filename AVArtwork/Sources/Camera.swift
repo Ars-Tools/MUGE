@@ -18,12 +18,13 @@
 @preconcurrency import func CoreMedia.CMSampleBufferGetPresentationTimeStamp
 @preconcurrency import let CoreVideo.kCVPixelBufferPixelFormatTypeKey
 @preconcurrency import let CoreVideo.kCVPixelFormatType_32BGRA
-@preconcurrency import typealias Combine.CurrentValueSubject
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
+@preconcurrency import typealias CoreVideo.CVBuffer
+import Signal
 @preconcurrency import CoreImage
 import Artwork
 import CIArtwork
+
+extension CVBuffer: @retroactive @unchecked Sendable {}
 public final class Camera: NSObject, @unchecked Sendable {
     enum Error: Swift.Error {
         case Input
@@ -31,7 +32,7 @@ public final class Camera: NSObject, @unchecked Sendable {
     }
     @usableFromInline
     let avCaptureSession: AVCaptureSession
-    public let cvImageBufferSubject: CurrentValueSubject<Optional<CVImageBuffer>, Never>
+    public let cvImageBufferSubject: Property<Optional<CVImageBuffer>>
     public init(device: AVCaptureDevice) throws {
         avCaptureSession = .init()
         cvImageBufferSubject = .init(.none)
@@ -69,7 +70,7 @@ extension Camera: AVArtwork {
     }
 }
 extension Camera: Artwork {
-    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         let device = queue.device
         var memory: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(kCFAllocatorDefault, .none, device, .none, &memory) == 0, let memory else {
@@ -128,11 +129,11 @@ extension Camera: Artwork {
 //        avCaptureSession.isRunning ? cvImageBufferSubject.value : .none
 //    }
 //}
-extension Camera: Publisher {
-    public typealias Output = CVImageBuffer
-    public typealias Failure = Never
-    public func receive<S>(subscriber: S) where S : Subscriber, S.Input == Output, S.Failure == Failure {
-        cvImageBufferSubject.compactMap(\.self).receive(subscriber: subscriber)
+extension Camera: Signal {
+    public typealias Element = CVImageBuffer
+    @discardableResult
+    public func subscribe(_ yield: @escaping @Sendable (CVImageBuffer) -> Void) -> any CancellableToken {
+        cvImageBufferSubject.compactMap { $0 }.subscribe(yield)
     }
 }
 extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate {

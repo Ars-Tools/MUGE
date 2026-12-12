@@ -69,8 +69,7 @@ func genNS() -> NSImage {
 #endif
 
 @preconcurrency import Metal
-@preconcurrency import protocol Combine.Publisher
-import protocol SwiftUI.Gesture
+import Signal
 import protocol Artwork.Artwork
 import CoreImage.CIFilterBuiltins
 public enum Visualise {}
@@ -89,7 +88,7 @@ extension Visualise.AxesXY {
     }
 }
 extension Visualise.AxesXY: MTL.Article {
-    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> (MTLClearColor, @Sendable (Cursor, any MTL4RenderCommandEncoder) -> Void) {
+    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, any MTL4RenderCommandEncoder) -> Void) {
         let device = queue.device
         let library = try device.defaultLibrary(package: .module)
         let compiler = try device.defaultCompiler()

@@ -15,7 +15,7 @@ extension Renderer {
 }
 extension Renderer.ViewOnly: Artwork {
     @usableFromInline
-    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         let device = queue.device
         let compiler = try device.defaultCompiler()
         let residency = try device.makeResidencySet(descriptor: .init())

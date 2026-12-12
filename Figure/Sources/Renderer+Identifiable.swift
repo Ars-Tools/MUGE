@@ -5,9 +5,10 @@
 //  Created by Kota on 7/29/26.
 //
 import Artwork
+import class Dispatch.DispatchQueue
 import simd
 import Synchronization
-@preconcurrency import Combine
+import Signal
 extension Renderer {
     @usableFromInline
     struct Identifiable<Elements: Collection<Shape> & Sendable>: Sendable where Elements.Index: Strideable, Elements.Index.Stride: BinaryInteger {
@@ -15,12 +16,12 @@ extension Renderer {
         @usableFromInline let clear: MTLClearColor
         @usableFromInline let color: SIMD4<Float32>
         @usableFromInline let elements: Elements
-        @usableFromInline let dispatch: @Sendable (Elements.Index, SIMD2<Float64>, any Gesture) -> Void
+        @usableFromInline let dispatch: @Sendable (Elements.Index, SIMD2<Float64>, GestureEvent) -> Void
     }
 }
 extension Renderer.Identifiable: Artwork {
     @usableFromInline
-    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         let device = queue.device
         let compiler = try device.defaultCompiler()
         let residency = try device.makeResidencySet(descriptor: .init())
@@ -88,29 +89,32 @@ extension Renderer.Identifiable: Artwork {
             }
         }
         let oneshot = try unsafeBitCast(repeatElement(MTLResidencySetDescriptor(), count: format.slot).map(device.makeResidencySet(descriptor:)), to: Array<MTLResidencySet & Sendable>.self)
-        let subscription = events.receive(on: self.queue).sink { [format, elements, dispatch] in
-            let texture = texture.withLock(\.self)
-            let size = SIMD2<Int>(texture.width, texture.height)
-            let origin = SIMD2<Int>(clamp($0 * .init(size), min: .init(repeating: 0.0), max: .init(size &- 1)))
-            let id = withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 1) {
-                $0.baseAddress.map {
-                    texture.getBytes($0,
-                                     bytesPerRow: MemoryLayout<UInt32>.stride,
-                                     bytesPerImage: MemoryLayout<UInt32>.stride,
-                                     from: .init(origin: .init(x: origin.x,
-                                                               y: origin.y,
-                                                               z: 0),
-                                                 size: .init(width: 1, height: 1, depth: 1)),
-                                     mipmapLevel: 0,
-                                     slice: .init(format.signal.signaledValue) % texture.arrayLength)
-                    return $0.pointee
+        let dispatchQueue = self.queue
+        let subscription = events.sink { [format, elements, dispatch, dispatchQueue] pt, gesture in
+            dispatchQueue.async {
+                let texture = texture.withLock(\.self)
+                let size = SIMD2<Int>(texture.width, texture.height)
+                let origin = SIMD2<Int>(clamp(pt * .init(size), min: .init(repeating: 0.0), max: .init(size &- 1)))
+                let id = withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 1) {
+                    $0.baseAddress.map {
+                        texture.getBytes($0,
+                                         bytesPerRow: MemoryLayout<UInt32>.stride,
+                                         bytesPerImage: MemoryLayout<UInt32>.stride,
+                                         from: .init(origin: .init(x: origin.x,
+                                                                   y: origin.y,
+                                                                   z: 0),
+                                                     size: .init(width: 1, height: 1, depth: 1)),
+                                         mipmapLevel: 0,
+                                         slice: .init(format.signal.signaledValue) % texture.arrayLength)
+                        return $0.pointee
+                    }
                 }
-            }
-            switch id.flatMap(Elements.Index.Stride.init(exactly:)).map(elements.startIndex.advanced(by: -1).advanced(by:)) {
-            case.some(let index) where elements.indices.contains(index):
-                dispatch(index, $0, $1)
-            case.some,.none:
-                break
+                switch id.flatMap(Elements.Index.Stride.init(exactly:)).map(elements.startIndex.advanced(by: -1).advanced(by:)) {
+                case.some(let index) where elements.indices.contains(index):
+                    dispatch(index, pt, gesture)
+                case.some,.none:
+                    break
+                }
             }
         }
         return { [clear, arguments, subscription] cursor, command, target in
@@ -162,7 +166,7 @@ extension Renderer.Identifiable: Artwork {
     }
 }
 extension Collection where Self: Sendable, Element == any Shape, Index: Strideable, Index.Stride: BinaryInteger {
-    public func artwork(clear: MTLClearColor, color: SIMD4<some BinaryFloatingPoint>, on queue: DispatchQueue = .global(), handlers: @Sendable @escaping (Index, SIMD2<Float64>, any Gesture) -> Void) -> some Artwork {
+    public func artwork(clear: MTLClearColor, color: SIMD4<some BinaryFloatingPoint>, on queue: DispatchQueue = .global(), handlers: @Sendable @escaping (Index, SIMD2<Float64>, GestureEvent) -> Void) -> some Artwork {
         Renderer.Identifiable(queue: queue,
                               clear: clear,
                               color: .init(color),

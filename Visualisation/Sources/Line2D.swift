@@ -14,7 +14,7 @@ public struct Line2D {
     
 }
 extension Line2D: Artwork {
-    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         let N = 1024
         let M = 16
         let device = queue.device

@@ -6,7 +6,8 @@
 //
 
 @preconcurrency import Artwork
-@preconcurrency import Combine
+import Observation
+import Signal
 @preconcurrency import Metal
 import Foundation
 import SwiftUI
@@ -101,9 +102,9 @@ extension Bezier {
 }
 
 extension Bezier {
+    @Observable
     @MainActor
-    public final class EditorState: ObservableObject, @unchecked Sendable {
-        nonisolated public let objectWillChange = ObservableObjectPublisher()
+    public final class EditorState: @unchecked Sendable {
         public let document: Document
         public let maximumCurveCount: Int
         public let maximumPointCount: Int
@@ -623,7 +624,6 @@ extension Bezier.EditorState {
         body(&state)
         document.replace(curves: state.curves, points: state.points)
         publishRenderSnapshot()
-        objectWillChange.send()
     }
 
     private func publishRenderSnapshot() {
@@ -774,7 +774,7 @@ extension Bezier {
 
 extension Bezier {
     public struct Editor: View {
-        @StateObject private var editor: EditorState
+        @State private var editor: EditorState
         @State private var splitCount = 2
         @Environment(\.undoManager) private var undoManager
         private let style: Style
@@ -1050,7 +1050,7 @@ extension Bezier {
             }
         }
 
-        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
             let device = queue.device
             let compiler = try device.makeCompiler(descriptor: .init())
             let library = try device.makeDefaultLibrary(bundle: .module)
@@ -1085,7 +1085,8 @@ extension Bezier {
                 receiveInput(point, input)
             }
 
-            return { _, commandBuffer, target in
+            return { [subscription] _, commandBuffer, target in
+                _ = subscription
                 let snapshot = renderingSnapshot()
                 let curveCount = min(snapshot.curves.count, maximumCurveCount)
                 let pointCount = min(snapshot.points.count, maximumPointCount)
@@ -1163,24 +1164,19 @@ extension Bezier {
             }
         }
 
-        private static func input(from gesture: any Gesture) -> EditorState.Input? {
+        private static func input(from gesture: GestureEvent) -> EditorState.Input? {
             switch gesture {
-            case let drag as ArtworkDragGesture:
-                switch drag.phase {
-                case .began:
-                    .dragBegan
-                case .changed:
-                    .dragChanged
-                case .ended:
-                    .dragEnded
-                case .cancelled:
-                    .dragCancelled
-                }
-            case is DragGesture:
+            case .drag(.began):
+                .dragBegan
+            case .drag(.changed):
                 .dragChanged
-            case is TapGesture:
+            case .drag(.ended):
+                .dragEnded
+            case .drag(.cancelled):
+                .dragCancelled
+            case .tap:
                 .tap
-            case is LongPressGesture:
+            case .longPress:
                 .longPress
             default:
                 .none

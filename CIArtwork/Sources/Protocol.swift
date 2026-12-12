@@ -6,14 +6,14 @@
 //
 @_exported @preconcurrency import CoreImage
 @_exported @preconcurrency import CoreImage.CIFilterBuiltins
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import Artwork
 import os.log
 public protocol CIArtwork: Artwork {
     func ciImage(at: CFTimeInterval) -> Optional<CIImage>
 }
 extension CIArtwork where Self: Sendable {
-    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         let device = queue.device
         let fence = device.makeFence().unsafelyUnwrapped
         let mtlCommandQueue = device.makeCommandQueue().unsafelyUnwrapped

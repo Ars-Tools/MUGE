@@ -4,9 +4,8 @@
 //
 //  Created by Kota on 12/3/25.
 //
-import SwiftUI
 @preconcurrency import Metal
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import Artwork
 import Synchronization
 public struct GrayScott {
@@ -16,7 +15,7 @@ public struct GrayScott {
     }
 }
 extension GrayScott: Artwork {
-    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         
         let device = queue.device
         
@@ -130,7 +129,7 @@ extension GrayScott: Artwork {
         
         let cancel = events.sink {
             switch $1 {
-            case is TapGesture:
+            case .tap:
                 let x = min(max(Int($0.x * Float64(wide)), 0), wide - 32)
                 let y = min(max(Int($0.y * Float64(high)), 0), high - 32)
                 let region = MTLRegion(origin: .init(x: x, y: y, z: 0), size: .init(width: 32, height: 32, depth: 1))

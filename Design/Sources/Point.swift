@@ -147,7 +147,7 @@ extension Point {
 }
 extension Point.Preview: Artwork {
     @inlinable
-    func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+    func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         let device = queue.device
         let residency = try device.makeResidencySet(descriptor: .init())
         let buffer = try rawValue.mtlBuffer(for: device)
@@ -218,7 +218,7 @@ extension Point {
             self.style = style
         }
 
-        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
             guard !points.isEmpty else {
                 return { _, _, _ in }
             }

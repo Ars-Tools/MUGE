@@ -274,7 +274,7 @@ extension Bézier {
 
 extension Bézier.Preview: Artwork {
     @inlinable
-    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         let device = queue.device
         let residency = try device.makeResidencySet(descriptor: .init())
         let buffer = try rawValue.mtlBuffer(for: device)
@@ -502,7 +502,7 @@ extension Bezier {
             self.style = style
         }
 
-        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
             guard !beziers.isEmpty else {
                 return { _, _, _ in }
             }

@@ -15,7 +15,7 @@ public struct WaveEq2D {
     }
 }
 extension WaveEq2D: MTL.Texture {
-    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, any MTL4CommandBuffer) -> any MTLTexture) {
+    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, any MTL4CommandBuffer) -> any MTLTexture) {
         let device = queue.device
         let compiler = try device.makeCompiler(descriptor: .init())
         let library = try device.makeDefaultLibrary(bundle: .module)
@@ -46,7 +46,7 @@ extension WaveEq2D: MTL.Texture {
         let field = device.makeTexture(descriptor: fieldDescriptor).unsafelyUnwrapped
         let store = events.sink {
             switch $1 {
-            case is TapGesture:
+            case .tap:
                 let w = min(max(Int($0.x * Float64(size.x)), 0), size.x - 1)
                 let h = min(max(Int($0.y * Float64(size.y)), 0), size.y - 1)
                 let s = field.arrayLength - 1

@@ -27,7 +27,7 @@ extension NBody2D {
     }
 }
 extension NBody2D: Artwork {
-    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         let device = queue.device
         let library = try device.makeDefaultLibrary(bundle: .module)
         let compiler = try device.makeCompiler(descriptor: .init())

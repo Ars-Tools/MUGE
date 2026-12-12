@@ -4,31 +4,30 @@
 //
 //  Created by Kota on 12/3/25.
 //
-@_exported @preconcurrency import protocol Combine.Publisher
+@_exported import Signal
 @_exported @preconcurrency import Metal
-@_exported @preconcurrency import protocol SwiftUI.Gesture
-@_exported @preconcurrency import struct SwiftUI.DragGesture
 import typealias Synchronization.Atomic
 import func simd.min
 
-public struct ArtworkDragGesture: Gesture, Sendable {
-    public enum Phase: Sendable {
+@usableFromInline
+typealias SignalProtocol = Signal
+
+@frozen
+public enum GestureEvent: Sendable, Equatable {
+    @frozen
+    public enum Phase: Sendable, Equatable {
         case began
         case changed
         case ended
         case cancelled
     }
-
-    nonisolated public let phase: Phase
-
-    public init(phase: Phase) {
-        self.phase = phase
-    }
-
-    public var body: some Gesture {
-        DragGesture(minimumDistance: 0)
-    }
+    case tap(count: Int = 1)
+    case longPress(minimumDuration: Double = 0.5)
+    case drag(Phase)
+    case rotate(degrees: Double)
+    case magnify(scale: Double)
 }
+
 @frozen
 public struct Format: Sendable {
     public let interval: CFTimeInterval
@@ -43,7 +42,7 @@ public struct Cursor: Sendable {
 }
 public protocol Artwork: Sendable {
     @inlinable
-    func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void
+    func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void
 }
 public enum MTL {}
 extension MTL {
@@ -52,46 +51,14 @@ extension MTL {
         case Format
     }
 }
-//extension MTL.Kernel: Artwork {
-//    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
-//        let kernel = try source.map {
-//            try $0.callAsFunction(as: format, on: queue, with: events)
-//        }
-//        switch extra {
-//        case.stencil8:
-//            assertionFailure("not implemented")
-//            fallthrough
-//        case.depth32Float_stencil8, .depth24Unorm_stencil8:
-//            assertionFailure("not implemented")
-//            fallthrough
-//        case.depth32Float, .depth16Unorm:
-//            assertionFailure("not implemented")
-//            fallthrough
-//        default:
-//            return { [color] in
-//                let descriptor = MTL4RenderPassDescriptor()
-//                descriptor.colorAttachments[0].texture = $2
-//                descriptor.colorAttachments[0].clearColor = color
-//                descriptor.colorAttachments[0].loadAction = .clear
-//                descriptor.colorAttachments[0].storeAction = .store
-//                if case.some(let encoder) = $1.makeRenderCommandEncoder(descriptor: descriptor) {
-//                    for kernel in kernel {
-//                        kernel($0, encoder)
-//                    }
-//                    encoder.endEncoding()
-//                }
-//            }
-//        }
-//    }
-//}
 extension MTL {
     public protocol Texture: Artwork {
         @inlinable
-        func callAsFunction(on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, MTL4CommandBuffer) -> MTLTexture)
+        func callAsFunction(on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, MTL4CommandBuffer) -> MTLTexture)
     }
 }
 extension MTL.Texture {
-    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         switch try callAsFunction(on: queue, with: events) {
         case
             (let descriptor, let generator) where [format.output, descriptor.pixelFormat].allSatisfy([MTLPixelFormat.bgra8Unorm, MTLPixelFormat.bgra8Unorm_srgb].contains),
@@ -111,11 +78,11 @@ extension MTL.Texture {
 }
 extension MTL {
     public protocol Article: Artwork {
-        func callAsFunction(on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void)
+        func callAsFunction(on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void)
     }
 }
 extension MTL.Article {
-    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         switch try callAsFunction(on: queue, with: events) {
         case (let clear, let color):
             {
@@ -138,7 +105,7 @@ extension MTL.Article {
     }
 }
 extension MTLClearColor: MTL.Article {
-    public func callAsFunction(on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void) {
+    public func callAsFunction(on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void) {
         (self, { cursor, encoder in })
     }
 }

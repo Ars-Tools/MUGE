@@ -4,7 +4,7 @@
 //
 //  Created by Kota on 12/3/25.
 //
-@preconcurrency import typealias Combine.PassthroughSubject
+import Signal
 @preconcurrency import SwiftUI
 @preconcurrency import os.log
 import simd
@@ -27,7 +27,7 @@ final class MTLView: UIView {
 final class MTLViewController: UIViewController {
     @usableFromInline var link: Optional<CAMetalDisplayLink> = .none
     @usableFromInline var screen: Optional<CAMetalLayer> = .none
-    @usableFromInline var pass: PassthroughSubject<(SIMD2<Float64>, any Gesture), Never>?
+    @usableFromInline var pass: Relay<(SIMD2<Float64>, GestureEvent)>?
     @inlinable
     override func loadView() {
         view = MTLView()
@@ -61,23 +61,23 @@ final class MTLViewController: UIViewController {
             guard tap.state == .ended else {
                 return
             }
-            pass?.send((point, TapGesture(count: tap.numberOfTapsRequired)))
+            pass?.send((point, .tap(count: tap.numberOfTapsRequired)))
         case let press as UILongPressGestureRecognizer:
             guard press.state == .began else {
                 return
             }
-            pass?.send((point, LongPressGesture(minimumDuration: press.minimumPressDuration)))
+            pass?.send((point, .longPress(minimumDuration: press.minimumPressDuration)))
         case let pan as UIPanGestureRecognizer:
             switch pan.state {
             case .began:
-                pass?.send((point, TapGesture(count: 1)))
-                pass?.send((point, ArtworkDragGesture(phase: .began)))
+                pass?.send((point, .tap(count: 1)))
+                pass?.send((point, .drag(.began)))
             case .changed:
-                pass?.send((point, ArtworkDragGesture(phase: .changed)))
+                pass?.send((point, .drag(.changed)))
             case .ended:
-                pass?.send((point, ArtworkDragGesture(phase: .ended)))
+                pass?.send((point, .drag(.ended)))
             case .cancelled, .failed:
-                pass?.send((point, ArtworkDragGesture(phase: .cancelled)))
+                pass?.send((point, .drag(.cancelled)))
             default:
                 break
             }
@@ -119,7 +119,7 @@ extension Canvas: UIViewControllerRepresentable {
 @usableFromInline
 final class MTLViewController: NSViewController {
     @usableFromInline var link: CAMetalDisplayLink?
-    @usableFromInline var pass: PassthroughSubject<(SIMD2<Float64>, any Gesture), Never>?
+    @usableFromInline var pass: Relay<(SIMD2<Float64>, GestureEvent)>?
     @inlinable
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -148,26 +148,26 @@ final class MTLViewController: NSViewController {
         let point = normalised(gesture.location(in: view), in: view)
         switch gesture {
         case let tap as NSClickGestureRecognizer:
-            pass?.send((point, TapGesture(count: tap.numberOfClicksRequired)))
+            pass?.send((point, .tap(count: tap.numberOfClicksRequired)))
         case let press as NSPressGestureRecognizer:
-            pass?.send((point, LongPressGesture(minimumDuration: press.minimumPressDuration)))
+            pass?.send((point, .longPress(minimumDuration: press.minimumPressDuration)))
         case is NSPanGestureRecognizer:
             switch gesture.state {
             case .began:
-                pass?.send((point, ArtworkDragGesture(phase: .began)))
+                pass?.send((point, .drag(.began)))
             case .changed:
-                pass?.send((point, ArtworkDragGesture(phase: .changed)))
+                pass?.send((point, .drag(.changed)))
             case .ended:
-                pass?.send((point, ArtworkDragGesture(phase: .ended)))
+                pass?.send((point, .drag(.ended)))
             case .cancelled, .failed:
-                pass?.send((point, ArtworkDragGesture(phase: .cancelled)))
+                pass?.send((point, .drag(.cancelled)))
             default:
                 break
             }
         case let rot as NSRotationGestureRecognizer:
-            pass?.send((point, RotateGesture(minimumAngleDelta: .init(degrees: rot.rotationInDegrees))))
+            pass?.send((point, .rotate(degrees: rot.rotationInDegrees)))
         case let mag as NSMagnificationGestureRecognizer:
-            pass?.send((point, MagnifyGesture(minimumScaleDelta: mag.magnification)))
+            pass?.send((point, .magnify(scale: mag.magnification)))
         default:
             break
         }

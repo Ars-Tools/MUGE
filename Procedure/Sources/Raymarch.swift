@@ -4,16 +4,15 @@
 //
 //  Created by Kota on 12/6/25.
 //
-@preconcurrency import protocol Combine.Publisher
+import Signal
 @preconcurrency import Metal
-import protocol SwiftUI.Gesture
 import Artwork
 import Synchronization
 public struct Raymarch {
     public init() {}
 }
 extension Raymarch: Artwork {
-    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         let device = queue.device
         let compiler = try device.makeCompiler(descriptor: .init())
         let library = try compiler.device.makeDefaultLibrary(bundle: .module)

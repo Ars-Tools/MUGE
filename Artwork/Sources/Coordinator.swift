@@ -6,7 +6,7 @@
 //
 @preconcurrency import SwiftUI
 @preconcurrency import Metal
-@preconcurrency import typealias Combine.PassthroughSubject
+import Signal
 @usableFromInline
 final class Coordinator: Sendable {
     @usableFromInline let screen: CAMetalLayer
@@ -15,7 +15,7 @@ final class Coordinator: Sendable {
     @usableFromInline let queue: MTL4CommandQueue
     @usableFromInline let displaylink: CAMetalDisplayLink
     @usableFromInline let signal: MTLSharedEvent
-    @usableFromInline let events: PassthroughSubject<(SIMD2<Float64>, any Gesture), Never>
+    @usableFromInline let events: Relay<(SIMD2<Float64>, GestureEvent)>
     @usableFromInline let kernel: @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void
     init(artwork: Artwork, screen `default`: Optional<CAMetalLayer> = .none) throws {
         enum Error: Swift.Error {
