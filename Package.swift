@@ -19,6 +19,14 @@ let package = Package(
             name: "MUGE.Procedural",
             targets: ["Procedural"]
         ),
+        .library(
+            name: "MUGE.Design",
+            targets: ["Design"]
+        ),
+        .library(
+            name: "MUGE.Figure",
+            targets: ["Figure"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/Ars-Tools/fcikernel", from: .init(0, 0, 1))
@@ -26,12 +34,13 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "Artwork-Preview",
-            dependencies: ["Artwork", "AVArtwork", "CIArtwork", "CGArtwork", "Procedural"],
+            dependencies: ["Artwork", "AVArtwork", "CIArtwork", "CGArtwork", "Procedural", "Design", "Figure"],
             path: "Artwork/Preview"
         ),
         .target(
             name: "Artwork",
-            path: "Artwork/Sources"
+            path: "Artwork/Sources",
+            resources: [.process("Blit.metal")]
         ),
         .target(
             name: "AVArtwork",
@@ -48,6 +57,30 @@ let package = Package(
             name: "CGArtwork",
             dependencies: ["Artwork", "CIArtwork"],
             path: "CGArtwork/Sources"
+        ),
+        .target(
+            name: "Figure",
+            dependencies: ["Artwork"],
+            path: "Figure/Sources"
+        ),
+        .testTarget(
+            name: "FigureTest",
+            dependencies: ["Figure"],
+            path: "Figure/Tests"
+        ),
+        .target(
+            name: "Design",
+            dependencies: ["Artwork"],
+            path: "Design/Sources",
+            cSettings: [
+                .define("ACCELERATE_NEW_LAPACK"),
+                .define("ACCELERATE_LAPACK_ILP64")
+            ]
+        ),
+        .testTarget(
+            name: "DesignTest",
+            dependencies: ["Design"],
+            path: "Design/Tests"
         ),
         .target(
             name: "Procedural",

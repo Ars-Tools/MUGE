@@ -13,13 +13,13 @@ public protocol CIArtwork: Artwork {
     func ciImage(at: CFTimeInterval) -> Optional<CIImage>
 }
 extension CIArtwork where Self: Sendable {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: MTLResidencySet, signal: some Publisher<(SIMD2<Float64>, Gesture), Never>) throws -> @Sendable (CFTimeInterval, MTL4CommandBuffer, MTLTexture) -> Void {
-        let device = residency.device
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+        let device = queue.device
         let fence = device.makeFence().unsafelyUnwrapped
         let mtlCommandQueue = device.makeCommandQueue().unsafelyUnwrapped
         let ciContext = CIContext(mtlCommandQueue: mtlCommandQueue)
         return {
-            switch ciImage(at: $0) {
+            switch ciImage(at: $0.timestamp) {
             case.some(let image):
                 do {
                     let mtlCommandBuffer = mtlCommandQueue.makeCommandBuffer()

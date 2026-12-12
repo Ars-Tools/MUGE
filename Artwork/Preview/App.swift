@@ -10,6 +10,8 @@ import AVArtwork
 import CIArtwork
 import CGArtwork
 import Procedural
+import Design
+import Figure
 import CoreImage.CIFilterBuiltins
 @main
 struct App: SwiftUI.App {
@@ -29,11 +31,20 @@ struct App: SwiftUI.App {
 //            Exhibit(artwork: Stitch())
 //            Exhibit(artwork: Raymarch())
 //            Exhibit(artwork: Billboard.Screen())
+//            Exhibit(artwork: [Bézier.Curve.preview, Bézier.Curve.previex].artwork)
+            Exhibit(artwork: [
+                Triangle.preview.onGesture { gesture, position in
+                    print("Triangle hit", position, type(of: gesture))
+                }
+            ].artwork(clear: .init(red: 0.02, green: 0.02, blue: 0.03, alpha: 1),
+                      color: .init(1, 0.35, 0.15, 1),
+                      queue: .main))
+//            Exhibit(artwork: Bezier.preview.artwork(style: Bezier.previewStyle))
 //            Exhibit(artwork: WaveEq2D(size: .init(256, 256)))
 //            try!Exhibit(artwork: NBody2D(device: MTLCreateSystemDefaultDevice().unsafelyUnwrapped,
 //                                         object: repeatElement(0.1 ... 1.0, count: 64).map(Float32.random(in:)),
 //                                         length: 1024))
-            try!Exhibit(artwork: Visualise.AxesXY())
+//            try!Exhibit(artwork: Visualise.AxesXY())
             
         }
     }
@@ -47,6 +58,7 @@ func genCI() -> CIImage {
 //    let img = UIImage()
 //    return img.withRenderingMode(.alwaysOriginal)
 //}
+#if os(macOS) && !targetEnvironment(macCatalyst)
 func genNS() -> NSImage {
     let img = NSImage()
     
@@ -54,6 +66,7 @@ func genNS() -> NSImage {
     img.addRepresentation(NSCIImageRep(ciImage: genCI()))
     return img
 }
+#endif
 
 @preconcurrency import Metal
 @preconcurrency import protocol Combine.Publisher
@@ -75,11 +88,11 @@ extension Visualise.AxesXY {
         y = [:]
     }
 }
-extension Visualise.AxesXY: MTLArtwork.`Protocol` {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (CFTimeInterval, any MTL4RenderCommandEncoder) -> Void {
-        let device = residency.device
-        let library = try device.makeDefaultLibrary(bundle: .module)
-        let compiler = try device.makeCompiler(descriptor: .init())
+extension Visualise.AxesXY: MTL.Article {
+    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> (MTLClearColor, @Sendable (Cursor, any MTL4RenderCommandEncoder) -> Void) {
+        let device = queue.device
+        let library = try device.defaultLibrary(package: .module)
+        let compiler = try device.defaultCompiler()
         let xaxisDescriptor = MTL4MeshRenderPipelineDescriptor()
         xaxisDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         do {
@@ -120,14 +133,17 @@ extension Visualise.AxesXY: MTLArtwork.`Protocol` {
         xc.setAddress(xb.gpuAddress, index: 0)
         xc.setAddress(xb.gpuAddress + .init(64 * MemoryLayout<Float32>.stride), index: 1)
         
+        let residency = try device.makeResidencySet(descriptor: .init())
         residency.addAllocation(xb)
+        residency.commit()
+        queue.addResidencySet(residency)
         
-        return {
+        return (.init(), {
             $1.setRenderPipelineState(xk)
             $1.setArgumentTable(xc, stages: .mesh)
             $1.drawMeshThreadgroups(threadgroupsPerGrid: .init(width: 1, height: 1, depth: 1),
-                                          threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
-                                          threadsPerMeshThreadgroup: .init(width: 64, height: 1, depth: 1))
-        }
+                                    threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
+                                    threadsPerMeshThreadgroup: .init(width: 64, height: 1, depth: 1))
+        })
     }
 }

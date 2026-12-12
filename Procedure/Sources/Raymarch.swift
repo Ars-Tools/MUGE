@@ -13,8 +13,8 @@ public struct Raymarch {
     public init() {}
 }
 extension Raymarch: Artwork {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (CFTimeInterval, any MTL4CommandBuffer, any MTLTexture) -> Void {
-        let device = residency.device
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        let device = queue.device
         let compiler = try device.makeCompiler(descriptor: .init())
         let library = try compiler.device.makeDefaultLibrary(bundle: .module)
         
@@ -32,7 +32,7 @@ extension Raymarch: Artwork {
         let rpDescriptor = MTL4RenderPipelineDescriptor()
         rpDescriptor.vertexFunctionDescriptor = vsDescriptor
         rpDescriptor.fragmentFunctionDescriptor = fsDescriptor
-        rpDescriptor.colorAttachments[0].pixelFormat = format
+        rpDescriptor.colorAttachments[0].pixelFormat = format.output
         rpDescriptor.colorAttachments[0].blendingState = .disabled
         
         let pipeline = try compiler.makeRenderPipelineState(descriptor: rpDescriptor)
@@ -42,12 +42,15 @@ extension Raymarch: Artwork {
         atDescriptor.maxBufferBindCount = 1
         let argument = try device.makeArgumentTable(descriptor: atDescriptor)
         argument.setAddress(buffer.gpuAddress, index: 0)
+        let residency = try device.makeResidencySet(descriptor: .init())
         residency.addAllocation(buffer)
+        residency.commit()
+        queue.addResidencySet(residency)
         
         return {
            
 //            print($0, elapse.add(1, ordering: .acquiringAndReleasing))
-            buffer.contents().storeBytes(of: Float32(fmod($0, 3600)), as: Float32.self)
+            buffer.contents().storeBytes(of: Float32(fmod($0.timestamp, 3600)), as: Float32.self)
 //            buffer.contents().storeBytes(of: 0.01 * Float32(elapse.add(1, ordering: .acquiringAndReleasing).oldValue), as: Float32.self)
             let descriptor = MTL4RenderPassDescriptor()
             descriptor.colorAttachments[0].texture = $2

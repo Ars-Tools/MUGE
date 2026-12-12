@@ -27,8 +27,8 @@ extension NBody2D {
     }
 }
 extension NBody2D: Artwork {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: MTLResidencySet, signal: some Publisher<(SIMD2<Double>, Gesture), Never>) throws -> @Sendable (CFTimeInterval, MTL4CommandBuffer, MTLTexture) -> Void {
-        let device = residency.device
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+        let device = queue.device
         let library = try device.makeDefaultLibrary(bundle: .module)
         let compiler = try device.makeCompiler(descriptor: .init())
         let constant = MTLFunctionConstantValues()
@@ -52,7 +52,7 @@ extension NBody2D: Artwork {
         
         let renderDescriptor = MTL4RenderPipelineDescriptor()
         do {
-            renderDescriptor.colorAttachments[0].pixelFormat = format
+            renderDescriptor.colorAttachments[0].pixelFormat = format.output
             renderDescriptor.colorAttachments[0].blendingState = .disabled
         }
         do {
@@ -92,7 +92,10 @@ extension NBody2D: Artwork {
             }
         }
         
-        residency.addAllocations([x, y, z])
+        let residency = try device.makeResidencySet(descriptor: .init())
+        residency.addAllocations([x, y, z, w])
+        residency.commit()
+        queue.addResidencySet(residency)
         
         let count = Atomic<Int>(.zero)
         return {

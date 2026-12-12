@@ -16,10 +16,10 @@ public struct GrayScottWE {
     }
 }
 extension GrayScottWE: Artwork {
-    public func callAsFunction(as format: MTLPixelFormat,
-                               in residency: MTLResidencySet,
-                               signal: some Publisher<(SIMD2<Float64>, Gesture), Never>) throws -> @Sendable (CFTimeInterval, MTL4CommandBuffer, MTLTexture) -> Void {
-        let device = residency.device
+    public func callAsFunction(as format: Format,
+                               on queue: MTL4CommandQueue,
+                               with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+        let device = queue.device
         let compiler = try device.makeCompiler(descriptor: .init())
         let library = try compiler.device.makeDefaultLibrary(bundle: .module)
         
@@ -64,7 +64,7 @@ extension GrayScottWE: Artwork {
         let sk = try compiler.makeComputePipelineState(descriptor: skDescriptor)
         
         let rpDescriptor = MTL4RenderPipelineDescriptor()
-        rpDescriptor.colorAttachments[0].pixelFormat = format
+        rpDescriptor.colorAttachments[0].pixelFormat = format.output
         rpDescriptor.colorAttachments[0].blendingState = .disabled
         do {
             let vsDescriptor = MTL4LibraryFunctionDescriptor()
@@ -101,6 +101,7 @@ extension GrayScottWE: Artwork {
                         withBytes: Array<Float32>(repeating: 0.25, count: 64 * 64 * 2 * 4),
                         bytesPerRow: MemoryLayout<Float32>.stride * 64,
                         bytesPerImage: MemoryLayout<Float32>.stride * 64 * 64)
+        let residency = try device.makeResidencySet(descriptor: .init())
         residency.addAllocation(texture)
         
         let buffer = device.makeBuffer(length: MemoryLayout<SIMD2<Float32>>.stride * 4).unsafelyUnwrapped
@@ -124,17 +125,20 @@ extension GrayScottWE: Artwork {
         vstable.setAddress(rot.gpuAddress, index: 1)
         
         residency.addAllocation(rot)
+        residency.commit()
+        queue.addResidencySet(residency)
         
         let fstableDescriptor = MTL4ArgumentTableDescriptor()
         fstableDescriptor.maxTextureBindCount = 1
         let fstable = try device.makeArgumentTable(descriptor: fstableDescriptor)
         fstable.setTexture(texture.gpuResourceID, index: 0)
         
-        let cancel = signal.sink {
-            let p = $0 * SIMD2<Float64>(.init(wide), .init(high))
+        let cancel = events.sink {
             switch $1 {
             case is TapGesture:
-                texture.replace(region: .init(origin: .init(x: .init(p.x), y: .init(p.y), z: 0),
+                let x = min(max(Int($0.x * Float64(wide)), 0), wide - 8)
+                let y = min(max(Int($0.y * Float64(high)), 0), high - 8)
+                texture.replace(region: .init(origin: .init(x: x, y: y, z: 0),
                                               size: .init(width: 8, height: 8, depth: 1)),
                                 mipmapLevel: 0, slice: 3,
                                 withBytes: Array<Float32>(repeating: 1, count: 8 * 8),

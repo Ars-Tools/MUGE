@@ -24,7 +24,6 @@
 @preconcurrency import CoreImage
 import Artwork
 import CIArtwork
-import Synchronization
 public final class Camera: NSObject, @unchecked Sendable {
     enum Error: Swift.Error {
         case Input
@@ -70,43 +69,37 @@ extension Camera: AVArtwork {
     }
 }
 extension Camera: Artwork {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (CFTimeInterval, any MTL4CommandBuffer, any MTLTexture) -> Void {
-        let device = residency.device
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        let device = queue.device
         var memory: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(kCFAllocatorDefault, .none, device, .none, &memory) == 0, let memory else {
             throw Error.Output
         }
-        let counter = Atomic<Bool>(true)
-        let resources = try repeatElement(MTLResidencySetDescriptor(), count: 2).map(device.makeResidencySet(descriptor:))
         let compiler = try device.makeCompiler(descriptor: .init())
-        let rgb = try Blit.Uni(with: compiler, to: format, scale: .init(1, -1), name: "RGB2RGB")
-        let yuv = try Blit.Bi(with: compiler, to: format, scale: .init(1, -1), name: "YCbCr2RGB")
+        let rgb = try Blit.Uni(with: compiler, to: format.output, scale: .init(1, -1), name: "RGB2RGB")
+        let yuv = try Blit.Bi(with: compiler, to: format.output, scale: .init(1, -1), name: "YCbCr2RGB")
         return { [cvImageBufferSubject] in
-            guard case.some(let buffer) = cvImageBufferSubject.value else { return }
-            let resource = switch counter.logicalXor(true, ordering: .acquiringAndReleasing) {
-            case (true, false):
-                resources[0]
-            case (false, true):
-                resources[1]
-            default:
-                fatalError()
-            }
-            resource.removeAllAllocations()
+            guard case.some(let buffer) = cvImageBufferSubject.value,
+                  case.some(let residency) = try?$1.device.makeResidencySet(descriptor: .init()) else { return }
             switch CVPixelBufferGetPixelFormatType(buffer) {
             case kCVPixelFormatType_32RGBA:
                 assert(!CVPixelBufferIsPlanar(buffer))
                 var cvMetalTexture: CVMetalTexture?
                 guard CVMetalTextureCacheCreateTextureFromImage(.none, memory, buffer, .none, .rgba8Unorm, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvMetalTexture) != kCVReturnSuccess,
                     case.some(let texture) = cvMetalTexture.flatMap(CVMetalTextureGetTexture) else { return }
+                residency.addAllocation(texture)
+                residency.commit()
+                $1.useResidencySet(residency)
                 rgb.render(to: $2, with: $1, primary: texture)
-                resource.addAllocation(texture)
             case kCVPixelFormatType_32BGRA:
                 assert(!CVPixelBufferIsPlanar(buffer))
                 var cvMetalTexture: CVMetalTexture?
                 guard CVMetalTextureCacheCreateTextureFromImage(.none, memory, buffer, .none, .bgra8Unorm, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvMetalTexture) != kCVReturnSuccess,
                     case.some(let texture) = cvMetalTexture.flatMap(CVMetalTextureGetTexture) else { return }
+                residency.addAllocation(texture)
+                residency.commit()
+                $1.useResidencySet(residency)
                 rgb.render(to: $2, with: $1, primary: texture)
-                resource.addAllocation(texture)
             case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
                 assert(CVPixelBufferIsPlanar(buffer))
                 assert(CVPixelBufferGetPlaneCount(buffer) == 2)
@@ -119,13 +112,13 @@ extension Camera: Artwork {
                     case.some(let C) = C.flatMap(CVMetalTextureGetTexture) else {
                     return
                 }
+                residency.addAllocations([Y, C])
+                residency.commit()
+                $1.useResidencySet(residency)
                 yuv.render(to: $2, with: $1, primary: Y, secondary: C)
-                resource.addAllocations([Y, C])
             default:
                 break
             }
-            resource.commit()
-            $1.useResidencySet(resource)
         }
     }
 }

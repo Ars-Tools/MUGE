@@ -14,9 +14,9 @@ public struct WaveEq2D {
         self.size = size
     }
 }
-extension WaveEq2D: MTXArtwork {
-    public func callAsFunction(in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> (MTLTextureDescriptor, @Sendable (CFTimeInterval, any MTL4CommandBuffer) -> any MTLTexture) {
-        let device = residency.device
+extension WaveEq2D: MTL.Texture {
+    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, any MTL4CommandBuffer) -> any MTLTexture) {
+        let device = queue.device
         let compiler = try device.makeCompiler(descriptor: .init())
         let library = try device.makeDefaultLibrary(bundle: .module)
         let stateDescriptor = MTL4ComputePipelineDescriptor()
@@ -44,11 +44,11 @@ extension WaveEq2D: MTXArtwork {
         fieldDescriptor.usage = [.shaderRead, .shaderWrite]
         fieldDescriptor.arrayLength = 24
         let field = device.makeTexture(descriptor: fieldDescriptor).unsafelyUnwrapped
-        let store = signal.sink {
+        let store = events.sink {
             switch $1 {
             case is TapGesture:
-                let w = Int($0.x * Float64(size.x))
-                let h = Int($0.y * Float64(size.y))
+                let w = min(max(Int($0.x * Float64(size.x)), 0), size.x - 1)
+                let h = min(max(Int($0.y * Float64(size.y)), 0), size.y - 1)
                 let s = field.arrayLength - 1
                 let r = MTLRegionMake2D(w, h, 1, 1)
                 var v = 0 as Float32
@@ -80,7 +80,10 @@ extension WaveEq2D: MTXArtwork {
             return $1
         }
         
+        let residency = try device.makeResidencySet(descriptor: .init())
         residency.addAllocations([field, index])
+        residency.commit()
+        queue.addResidencySet(residency)
         
         let threadsPerThreadgroup = MTLSize(width: 32, height: 32, depth: 1)
         let threadgroupsPerGrid = MTLSize(width: (size.x + 31) / 32, height: (size.y + 31) / 32, depth: 1)

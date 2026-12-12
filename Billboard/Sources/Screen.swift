@@ -11,8 +11,8 @@ public struct Screen {
     public init() {}
 }
 extension Screen: Artwork {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (CFTimeInterval, any MTL4CommandBuffer, any MTLTexture) -> Void {
-        let device = residency.device
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        let device = queue.device
         let compiler = try device.makeCompiler(descriptor: .init())
         let library = try device.makeDefaultLibrary(bundle: .module)
         let vs = MTL4LibraryFunctionDescriptor()
@@ -41,13 +41,16 @@ extension Screen: Artwork {
         let rp = MTL4RenderPipelineDescriptor()
         do {
             rp.colorAttachments[0].blendingState = .disabled
-            rp.colorAttachments[0].pixelFormat = format
+            rp.colorAttachments[0].pixelFormat = format.output
             rp.vertexFunctionDescriptor = vs
             rp.fragmentFunctionDescriptor = fs
         }
         let pipeline = try compiler.makeRenderPipelineState(descriptor: rp)
         let elapse = device.makeBuffer(length: MemoryLayout<Float32>.size).unsafelyUnwrapped
+        let residency = try device.makeResidencySet(descriptor: .init())
         residency.addAllocation(elapse)
+        residency.commit()
+        queue.addResidencySet(residency)
         
         let descriptor = MTL4ArgumentTableDescriptor()
         descriptor.maxBufferBindCount = 2
@@ -58,7 +61,7 @@ extension Screen: Artwork {
         
         
         return {
-            elapse.contents().storeBytes(of: Float32(fmod($0, 3600)), as: Float32.self)
+            elapse.contents().storeBytes(of: Float32(fmod($0.timestamp, 3600)), as: Float32.self)
             
             let descriptor = MTL4RenderPassDescriptor()
             descriptor.colorAttachments[0].clearColor = .init()

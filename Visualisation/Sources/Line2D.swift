@@ -14,14 +14,14 @@ public struct Line2D {
     
 }
 extension Line2D: Artwork {
-    public func callAsFunction(as format: MTLPixelFormat, in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> @Sendable (CFTimeInterval, MTL4CommandBuffer, MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         let N = 1024
         let M = 16
-        let device = residency.device
+        let device = queue.device
         let library = try device.makeDefaultLibrary(bundle: .module)
         let compiler = try device.makeCompiler(descriptor: .init())
         let stateDescriptor = MTL4RenderPipelineDescriptor()
-        stateDescriptor.colorAttachments[0].pixelFormat = format
+        stateDescriptor.colorAttachments[0].pixelFormat = format.output
         stateDescriptor.colorAttachments[0].blendingState = .disabled
         do {
             let basical = MTL4LibraryFunctionDescriptor()

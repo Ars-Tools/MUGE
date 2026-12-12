@@ -1050,15 +1050,15 @@ extension Bezier {
             }
         }
 
-        public func callAsFunction(as format: MTLPixelFormat, on queue: any MTL4CommandQueue, signal: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (CFTimeInterval, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Publisher<(SIMD2<Float64>, any Gesture), Never>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
             let device = queue.device
             let compiler = try device.makeCompiler(descriptor: .init())
             let library = try device.makeDefaultLibrary(bundle: .module)
 
-            let curvePipeline = try Self.pipeline(named: "bezierEditorCurveMesh", fragment: "bezierEditorFragment", format: format, compiler: compiler, library: library)
-            let controlPipeline = try Self.pipeline(named: "bezierEditorControlMesh", fragment: "bezierEditorFragment", format: format, compiler: compiler, library: library)
-            let handlePipeline = try Self.pipeline(named: "bezierEditorHandleMesh", fragment: "bezierEditorFragment", format: format, compiler: compiler, library: library)
-            let pointPipeline = try Self.pipeline(named: "pointEditorMesh", fragment: "pointEditorFragment", format: format, compiler: compiler, library: library)
+            let curvePipeline = try Self.pipeline(named: "bezierEditorCurveMesh", fragment: "bezierEditorFragment", format: format.output, compiler: compiler, library: library)
+            let controlPipeline = try Self.pipeline(named: "bezierEditorControlMesh", fragment: "bezierEditorFragment", format: format.output, compiler: compiler, library: library)
+            let handlePipeline = try Self.pipeline(named: "bezierEditorHandleMesh", fragment: "bezierEditorFragment", format: format.output, compiler: compiler, library: library)
+            let pointPipeline = try Self.pipeline(named: "pointEditorMesh", fragment: "pointEditorFragment", format: format.output, compiler: compiler, library: library)
 
             let maximumCurveCount = max(1, maximumCurveCount)
             let maximumPointCount = max(1, maximumPointCount)
@@ -1078,7 +1078,7 @@ extension Bezier {
             residency.commit()
             queue.addResidencySet(residency)
 
-            let subscription = signal.sink { point, gesture in
+            let subscription = events.sink { point, gesture in
                 guard let input = Self.input(from: gesture) else {
                     return
                 }

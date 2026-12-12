@@ -5,6 +5,7 @@
 //  Created by Kota on 12/8/25.
 //
 @preconcurrency import Metal
+@usableFromInline
 package enum Blit {
     package struct Null: Protocol {
         @usableFromInline let state: MTLRenderPipelineState
