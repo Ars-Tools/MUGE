@@ -11,6 +11,7 @@ let package = Package(
         .tvOS(.v26),
     ],
     products: [
+        .library(name: "MUGE.Viewport", targets: ["Viewport"]),
         .library(
             name: "MUGE.Artwork",
             targets: ["Artwork"]
@@ -37,6 +38,8 @@ let package = Package(
         .package(url: "https://github.com/Ars-Tools/fcikernel", from: .init(0, 0, 1)),
     ],
     targets: [
+        .target(name: "Viewport", path: "Viewport/Sources"),
+        .testTarget(name: "ViewportTests", dependencies: ["Viewport"], path: "Viewport/Tests"),
         .executableTarget(
             name: "Artwork-Preview",
             dependencies: [
