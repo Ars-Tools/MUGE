@@ -7,6 +7,7 @@ let package = Package(
     name: "MUGE",
     platforms: [
         .macOS(.v26),
+        .macCatalyst(.v26),
         .iOS(.v26),
         .tvOS(.v26),
     ],
