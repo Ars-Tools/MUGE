@@ -61,9 +61,13 @@ private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, la
     try verifyDisplayLinkClock(CoreVideoDisplayLink.self, layer: layer)
     #endif
 
-    guard let context = Metal4Context(slotCount: 2) else {
+    guard let context = Metal4Context(slotCount: 2, label: "Viewport.Test.A"),
+          let sibling = Metal4Context(device: context.device, slotCount: 3, label: "Viewport.Test.B") else {
         return
     }
+    // Single shared MTL4CommandQueue across independent Metal4Context instances on the same device
+    #expect((context.queue as AnyObject) === (sibling.queue as AnyObject))
+    #expect((context.queue as AnyObject) === (Metal4Context.commandQueue(for: context.device) as AnyObject))
     let gate = context.gate
     let now = CMClock.hostTimeClock.time
     let t1 = try #require(gate.acquire(until: now))

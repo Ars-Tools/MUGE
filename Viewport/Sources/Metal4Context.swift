@@ -4,20 +4,57 @@ import Metal
 import QuartzCore
 import Synchronization
 
-/// Shared Metal 4 execution context (`MTL4CommandQueue`, `MTL4Compiler`, per-slot `MTL4CommandAllocator`s,
-/// `MTLResidencySet`, and `InFlightGate`) for zero-overhead Metal 4 surface and offscreen rendering.
+/// Metal 4 execution context sharing a single per-device `MTL4CommandQueue` while owning
+/// per-surface `MTL4CommandAllocator`s, `MTL4CommandBuffer`, `MTLResidencySet`, and `InFlightGate`.
+/// `MTL4Compiler` instances are created transiently during shader/PSO setup and never retained at steady state.
 public final class Metal4Context: @unchecked Sendable {
+    private final class SharedQueue: @unchecked Sendable {
+        let queue: any MTL4CommandQueue
+        let submitLock = Mutex<Void>(())
+
+        init?(device: any MTLDevice) {
+            let desc = MTL4CommandQueueDescriptor()
+            desc.label = "MUGE.Viewport.SharedQueue"
+            guard let q = try? device.makeMTL4CommandQueue(descriptor: desc) else { return nil }
+            self.queue = q
+        }
+    }
+
+    private static let sharedQueues = Mutex<[UInt64: SharedQueue]>([:])
+
+    private static func sharedQueue(for device: any MTLDevice) -> SharedQueue? {
+        let id = device.registryID
+        if let existing = sharedQueues.withLock({ $0[id] }) {
+            return existing
+        }
+        guard let created = SharedQueue(device: device) else { return nil }
+        return sharedQueues.withLock { table in
+            if let raced = table[id] { return raced }
+            table[id] = created
+            return created
+        }
+    }
+
+    /// Returns the single process-wide `MTL4CommandQueue` shared for `device`.
+    public static func commandQueue(
+        for device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
+    ) -> (any MTL4CommandQueue)? {
+        guard let dev = device else { return nil }
+        return sharedQueue(for: dev)?.queue
+    }
+
     public let device: any MTLDevice
-    public let queue: any MTL4CommandQueue
-    public let compiler: any MTL4Compiler
+    public var queue: any MTL4CommandQueue { sharedQueue.queue }
     public let residencySet: any MTLResidencySet
     public let slotCount: Int
     public let gate: InFlightGate
+    public let label: String?
 
     private struct RetiredBox: @unchecked Sendable {
         var slots: [[any MTLAllocation]]
     }
 
+    private let sharedQueue: SharedQueue
     private let allocators: [any MTL4CommandAllocator]
     private let commandBuffer: any MTL4CommandBuffer
     private let encodeLock = Mutex<Void>(())
@@ -29,22 +66,18 @@ public final class Metal4Context: @unchecked Sendable {
         label: String? = nil
     ) {
         let count = max(1, slotCount)
-        let queueDesc = MTL4CommandQueueDescriptor()
-        queueDesc.label = label
-        let compilerDesc = MTL4CompilerDescriptor()
-        compilerDesc.label = label
         let residencyDesc = MTLResidencySetDescriptor()
         residencyDesc.label = label
         residencyDesc.initialCapacity = 32
 
         guard let dev = device,
-              let q = try? dev.makeMTL4CommandQueue(descriptor: queueDesc),
-              let comp = try? dev.makeCompiler(descriptor: compilerDesc),
+              let shared = Self.sharedQueue(for: dev),
               let residency = try? dev.makeResidencySet(descriptor: residencyDesc),
               let cmdBuf = dev.makeCommandBuffer(),
               let gate = InFlightGate(device: dev, capacity: count) else {
             return nil
         }
+        cmdBuf.label = label
 
         var allocs: [any MTL4CommandAllocator] = []
         allocs.reserveCapacity(count)
@@ -57,14 +90,12 @@ public final class Metal4Context: @unchecked Sendable {
             allocs.append(alloc)
         }
 
-        q.addResidencySet(residency)
-
         self.device = dev
-        self.queue = q
-        self.compiler = comp
+        self.sharedQueue = shared
         self.residencySet = residency
         self.slotCount = count
         self.gate = gate
+        self.label = label
         self.allocators = allocs
         self.commandBuffer = cmdBuf
         self.residencyLock = Mutex(RetiredBox(slots: Array(repeating: [], count: count)))
@@ -132,14 +163,27 @@ public final class Metal4Context: @unchecked Sendable {
         }
     }
 
-    // MARK: - Metal 4 Shader, Pipeline & Argument Table Builders
+    // MARK: - Metal 4 Transient Compiler, Pipeline & Argument Table Builders
 
-    public func makeLibrary(source: String, options: MTLCompileOptions? = nil, name: String? = nil) -> (any MTLLibrary)? {
+    /// Creates a transient `MTL4Compiler` for batching multiple shader/PSO builds within an initializer.
+    public func makeCompiler() -> (any MTL4Compiler)? {
+        let desc = MTL4CompilerDescriptor()
+        desc.label = label
+        return try? device.makeCompiler(descriptor: desc)
+    }
+
+    public func makeLibrary(
+        source: String,
+        options: MTLCompileOptions? = nil,
+        name: String? = nil,
+        compiler: (any MTL4Compiler)? = nil
+    ) -> (any MTLLibrary)? {
+        guard let comp = compiler ?? makeCompiler() else { return nil }
         let desc = MTL4LibraryDescriptor()
         desc.source = source
         desc.options = options
         desc.name = name
-        return try? compiler.makeLibrary(descriptor: desc)
+        return try? comp.makeLibrary(descriptor: desc)
     }
 
     public func makeArgumentTable(maxBufferCount: Int = 0, maxTextureCount: Int = 0, maxSamplerCount: Int = 0) -> (any MTL4ArgumentTable)? {
@@ -157,8 +201,10 @@ public final class Metal4Context: @unchecked Sendable {
         fragment: String,
         pixelFormat: MTLPixelFormat = .bgra8Unorm,
         sampleCount: Int = 1,
-        alphaBlend: Bool = false
+        alphaBlend: Bool = false,
+        compiler: (any MTL4Compiler)? = nil
     ) -> (any MTLRenderPipelineState)? {
+        guard let comp = compiler ?? makeCompiler() else { return nil }
         let vf = MTL4LibraryFunctionDescriptor()
         vf.library = library
         vf.name = vertex
@@ -185,7 +231,7 @@ public final class Metal4Context: @unchecked Sendable {
         } else {
             att.blendingState = .disabled
         }
-        return try? compiler.makeRenderPipelineState(descriptor: desc)
+        return try? comp.makeRenderPipelineState(descriptor: desc)
     }
 
     // MARK: - Frame Presentation & Offscreen Execution
@@ -205,16 +251,20 @@ public final class Metal4Context: @unchecked Sendable {
             let allocator = allocators[slot]
             allocator.reset()
             commandBuffer.beginCommandBuffer(allocator: allocator)
+            commandBuffer.useResidencySet(residencySet)
             commandBuffer.useResidencySet(drawable.layer.residencySet)
 
             let ok = encode(slot, commandBuffer)
             commandBuffer.endCommandBuffer()
             guard ok else { return false }
 
-            queue.waitForDrawable(drawable)
-            queue.commit([commandBuffer])
-            gate.signal(queue, ticket: ticket)
-            queue.signalDrawable(drawable)
+            let q = sharedQueue.queue
+            sharedQueue.submitLock.withLock { _ in
+                q.waitForDrawable(drawable)
+                q.commit([commandBuffer])
+                gate.signal(q, ticket: ticket)
+                q.signalDrawable(drawable)
+            }
             return true
         }
 
@@ -247,14 +297,18 @@ public final class Metal4Context: @unchecked Sendable {
             let allocator = allocators[slot]
             allocator.reset()
             commandBuffer.beginCommandBuffer(allocator: allocator)
+            commandBuffer.useResidencySet(residencySet)
             commandBuffer.useResidencySet(tempResidency)
 
             let ok = encode(slot, commandBuffer, texture)
             commandBuffer.endCommandBuffer()
             guard ok else { return false }
 
-            queue.commit([commandBuffer])
-            gate.signal(queue, ticket: ticket)
+            let q = sharedQueue.queue
+            sharedQueue.submitLock.withLock { _ in
+                q.commit([commandBuffer])
+                gate.signal(q, ticket: ticket)
+            }
             return true
         }
 
