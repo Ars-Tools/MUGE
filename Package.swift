@@ -39,7 +39,13 @@ let package = Package(
         .package(url: "https://github.com/Ars-Tools/fcikernel", from: .init(0, 0, 1)),
     ],
     targets: [
-        .target(name: "Viewport", path: "Viewport/Sources"),
+        .target(
+            name: "Viewport",
+            dependencies: [
+                .product(name: "MUCE.Chrono", package: "muce"),
+            ],
+            path: "Viewport/Sources"
+        ),
         .testTarget(name: "ViewportTests", dependencies: ["Viewport"], path: "Viewport/Tests"),
         .executableTarget(
             name: "Artwork-Preview",
