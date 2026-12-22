@@ -58,6 +58,7 @@ let package = Package(
         .target(
             name: "Artwork",
             dependencies: [
+                "Viewport",
                 .product(name: "MUCE.Signal", package: "muce"),
             ],
             path: "Artwork/Sources",

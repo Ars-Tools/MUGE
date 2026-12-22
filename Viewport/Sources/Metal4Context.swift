@@ -43,6 +43,19 @@ public final class Metal4Context: @unchecked Sendable {
         return sharedQueue(for: dev)?.queue
     }
 
+    /// Executes an atomic submission sequence (`waitForDrawable`, `commit`, `signalEvent`, `signalDrawable`)
+    /// serialized on the single shared `MTL4CommandQueue` for `device`.
+    @discardableResult
+    public static func withCommandQueue<R>(
+        for device: any MTLDevice,
+        _ body: (any MTL4CommandQueue) throws -> R
+    ) rethrows -> R? {
+        guard let shared = sharedQueue(for: device) else { return nil }
+        return try shared.submitLock.withLock { _ in
+            try body(shared.queue)
+        }
+    }
+
     public let device: any MTLDevice
     public var queue: any MTL4CommandQueue { sharedQueue.queue }
     public let residencySet: any MTLResidencySet

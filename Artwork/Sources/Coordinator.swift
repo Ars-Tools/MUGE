@@ -7,86 +7,106 @@
 @preconcurrency import SwiftUI
 @preconcurrency import Metal
 import Signal
+import Synchronization
+import Viewport
+
 @usableFromInline
-final class Coordinator: Sendable {
+enum CoordinatorError: Swift.Error {
+    case noDevice
+    case noBuffer
+}
+
+@usableFromInline
+final class Coordinator<Link: DisplayLink>: @unchecked Sendable {
     @usableFromInline let screen: CAMetalLayer
-    @usableFromInline let allocators: Array<MTL4CommandAllocator>
-    @usableFromInline let buffer: MTL4CommandBuffer
-    @usableFromInline let queue: MTL4CommandQueue
-    @usableFromInline let displaylink: CAMetalDisplayLink
-    @usableFromInline let signal: MTLSharedEvent
+    @usableFromInline let queue: any MTL4CommandQueue
+    @usableFromInline let displaylink: Link
+    @usableFromInline let gate: InFlightGate
+    @usableFromInline var signal: any MTLSharedEvent { gate.event }
     @usableFromInline let events: Relay<(SIMD2<Float64>, GestureEvent)>
-    @usableFromInline let kernel: @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void
-    init(artwork: Artwork, screen `default`: Optional<CAMetalLayer> = .none) throws {
-        enum Error: Swift.Error {
-            case noDevice
-            case noBuffer
-        }
-        screen = switch `default` {
-        case.some(let layer) where !layer.framebufferOnly:
+
+    init(
+        artwork: Artwork,
+        linkType: Link.Type = Link.self,
+        screen `default`: Optional<CAMetalLayer> = .none
+    ) throws {
+        let targetScreen: CAMetalLayer = switch `default` {
+        case .some(let layer) where !layer.framebufferOnly:
             layer
-        case.some,.none:
+        case .some, .none:
             .init()
         }
-        screen.device = screen.preferredDevice ?? MTLCreateSystemDefaultDevice()
-        guard case.some(let device) = screen.device else {
-            throw Error.noDevice
+        targetScreen.framebufferOnly = false
+        targetScreen.device = targetScreen.preferredDevice ?? MTLCreateSystemDefaultDevice()
+        guard let device = targetScreen.device,
+              let sharedQueue = Metal4Context.commandQueue(for: device) else {
+            throw CoordinatorError.noDevice
         }
-        queue = try device.makeMTL4CommandQueue(descriptor: .init())
-        queue.addResidencySet(screen.residencySet)
-        let displaylink = CAMetalDisplayLink(metalLayer: screen)
-        let interval = displaylink.preferredFrameRateRange.preferred.map {
-            0 < $0 ? 1 / CFTimeInterval($0) : 0
-        } ?? 0
-        signal = switch device.makeSharedEvent() {
-        case.some(let event):
-            event
-        case.none:
-            throw Error.noBuffer
+        let slotCount = max(1, targetScreen.maximumDrawableCount)
+        guard let inFlightGate = InFlightGate(device: device, capacity: slotCount),
+              let cmdBuffer = device.makeCommandBuffer() else {
+            throw CoordinatorError.noBuffer
         }
-        events = .init()
-        kernel = try artwork(as: .init(interval: interval,
-                                       slot: screen.maximumDrawableCount,
-                                       signal: signal,
-                                       output: screen.pixelFormat),
-                             on: queue,
-                             with: events)
-        buffer = switch device.makeCommandBuffer() {
-        case.some(let buffer):
-            buffer
-        case.none:
-            throw Error.noBuffer
-        }
-        allocators = try repeatElement(MTL4CommandAllocatorDescriptor(), count: screen.maximumDrawableCount).map(device.makeCommandAllocator(descriptor:))
-        self.displaylink = displaylink
-        self.displaylink.delegate = self
-    }
-}
-extension Coordinator: CAMetalDisplayLinkDelegate {
-    @usableFromInline
-    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
-        let frameNumber = UInt64(update.drawable.drawableID) + 1
-        let slotCount = UInt64(allocators.count)
-        let handle = update.drawable.drawableID % allocators.count
-        let cursor = Cursor(timestamp: update.targetPresentationTimestamp, slot: handle)
-        if frameNumber > slotCount {
-            let remaining = max(0, update.targetTimestamp - CACurrentMediaTime())
-            let timeout = UInt64(min(remaining * 1000, Double(UInt64.max)))
-            guard signal.wait(untilSignaledValue: frameNumber - slotCount, timeoutMS: timeout) else {
-                return
+        let cmdAllocators = try repeatElement(MTL4CommandAllocatorDescriptor(), count: slotCount)
+            .map(device.makeCommandAllocator(descriptor:))
+
+        let preferredFPS = CAFrameRateRange.default.preferred
+        let interval: CFTimeInterval = (preferredFPS != nil && preferredFPS! > 0)
+            ? (1.0 / CFTimeInterval(preferredFPS!))
+            : (1.0 / 60.0)
+        let relay = Relay<(SIMD2<Float64>, GestureEvent)>()
+        let renderKernel = try artwork(
+            as: .init(
+                interval: interval,
+                slot: slotCount,
+                signal: inFlightGate.event,
+                output: targetScreen.pixelFormat
+            ),
+            on: sharedQueue,
+            with: relay
+        )
+
+        let encodeLock = Mutex<Void>(())
+        nonisolated(unsafe) let commandBuffer = cmdBuffer
+        nonisolated(unsafe) let allocators = cmdAllocators
+        let link = try linkType.init(
+            layer: targetScreen,
+            preferredFrameRateRange: .default,
+            schedule: .main
+        ) { frame in
+            guard let ticket = inFlightGate.acquire(until: frame.deadline) else { return }
+            let handle = Int((ticket - 1) % UInt64(slotCount))
+            let presentationSeconds = frame.presentation.isNumeric ? frame.presentation.seconds : 0
+            let cursor = Cursor(timestamp: presentationSeconds, slot: handle)
+            let drawable = frame.drawable
+
+            encodeLock.withLock { _ in
+                let allocator = allocators[handle]
+                allocator.reset()
+                commandBuffer.beginCommandBuffer(allocator: allocator)
+                commandBuffer.useResidencySet(drawable.layer.residencySet)
+                renderKernel(cursor, commandBuffer, drawable.texture)
+                commandBuffer.endCommandBuffer()
+
+                Metal4Context.withCommandQueue(for: device) { q in
+                    q.waitForDrawable(drawable)
+                    q.commit([commandBuffer])
+                    inFlightGate.signal(q, ticket: ticket)
+                    q.signalDrawable(drawable)
+                }
             }
+            drawable.present()
         }
-        let allocator = allocators[handle]
-        allocator.reset()
-        buffer.beginCommandBuffer(allocator: allocator)
-        kernel(cursor, buffer, update.drawable.texture)
-        buffer.endCommandBuffer()
-        //
-        queue.waitForDrawable(update.drawable)
-        queue.commit([buffer])
-        queue.signalEvent(signal, value: frameNumber)
-        queue.signalDrawable(update.drawable)
-        //
-        update.drawable.present()
+        link.isPaused = true
+
+        self.screen = targetScreen
+        self.queue = sharedQueue
+        self.gate = inFlightGate
+        self.events = relay
+        self.displaylink = link
+    }
+
+    deinit {
+        displaylink.invalidate()
     }
 }

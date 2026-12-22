@@ -7,46 +7,45 @@
 import Signal
 @preconcurrency import SwiftUI
 @preconcurrency import os.log
+import Viewport
 import simd
 @usableFromInline
-struct Canvas {
+struct Canvas<Link: DisplayLink> {
     @usableFromInline let artwork: Artwork
     @usableFromInline
-    func makeCoordinator() -> Coordinator {
-        try!.init(artwork: artwork)
+    func makeCoordinator() -> Coordinator<Link> {
+        try! .init(artwork: artwork, linkType: Link.self)
     }
 }
 #if canImport(UIKit)
 @usableFromInline
-final class MTLView: UIView {
-    override class var layerClass: AnyClass {
-        CAMetalLayer.self
-    }
-}
-@usableFromInline
-final class MTLViewController: UIViewController {
-    @usableFromInline var link: Optional<CAMetalDisplayLink> = .none
+final class MTLViewController<Link: DisplayLink>: UIViewController {
+    @usableFromInline var link: Optional<Link> = .none
     @usableFromInline var screen: Optional<CAMetalLayer> = .none
     @usableFromInline var pass: Relay<(SIMD2<Float64>, GestureEvent)>?
     @inlinable
-    override func loadView() {
-        view = MTLView()
-    }
-    @inlinable
     override func viewDidLoad() {
         super.viewDidLoad()
+        if let screen {
+            view.layer.addSublayer(screen)
+        }
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(recognise(gesture:))))
         view.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(recognise(gesture:))))
         view.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(recognise(gesture:))))
     }
     @inlinable
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        screen?.frame = view.bounds
+    }
+    @inlinable
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        link?.add(to: .main, forMode: .common)
+        link?.isPaused = false
     }
     @inlinable
     override func viewWillDisappear(_ animated: Bool) {
-        link?.remove(from: .main, forMode: .common)
+        link?.isPaused = true
         super.viewWillDisappear(animated)
     }
     @inlinable
@@ -95,30 +94,29 @@ final class MTLViewController: UIViewController {
 }
 extension Canvas: UIViewControllerRepresentable {
     @usableFromInline
-    func makeUIViewController(context: Context) -> MTLViewController {
-        let controller = MTLViewController()
+    func makeUIViewController(context: Context) -> MTLViewController<Link> {
+        let controller = MTLViewController<Link>()
         controller.screen = .some(context.coordinator.screen)
         controller.link = .some(context.coordinator.displaylink)
         controller.pass = .some(context.coordinator.events)
         return controller
     }
     @inlinable
-    func updateUIViewController(_ uiViewController: MTLViewController, context: Context) {
-        
+    func updateUIViewController(_ uiViewController: MTLViewController<Link>, context: Context) {
     }
     @inlinable
-    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: MTLViewController, context: Context) -> CGSize? {
-        guard case.some(let width) = proposal.width, 0 < width, case.some(let height) = proposal.height, 0 < height else {
-            return.none
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: MTLViewController<Link>, context: Context) -> CGSize? {
+        guard case .some(let width) = proposal.width, 0 < width, case .some(let height) = proposal.height, 0 < height else {
+            return .none
         }
         context.coordinator.screen.drawableSize = .init(width: width, height: height)
-        return.some(context.coordinator.screen.drawableSize)
+        return .some(context.coordinator.screen.drawableSize)
     }
 }
 #else
 @usableFromInline
-final class MTLViewController: NSViewController {
-    @usableFromInline var link: CAMetalDisplayLink?
+final class MTLViewController<Link: DisplayLink>: NSViewController {
+    @usableFromInline var link: Link?
     @usableFromInline var pass: Relay<(SIMD2<Float64>, GestureEvent)>?
     @inlinable
     override func viewDidLoad() {
@@ -132,11 +130,11 @@ final class MTLViewController: NSViewController {
     @inlinable
     override func viewDidAppear() {
         super.viewDidAppear()
-        link?.add(to: .main, forMode: .common)
+        link?.isPaused = false
     }
     @inlinable
     override func viewWillDisappear() {
-        link?.remove(from: .main, forMode: .common)
+        link?.isPaused = true
         super.viewWillDisappear()
     }
     @inlinable
@@ -183,27 +181,30 @@ final class MTLViewController: NSViewController {
 }
 extension Canvas: NSViewControllerRepresentable {
     @inlinable
-    func makeNSViewController(context: Context) -> MTLViewController {
-        let controller = MTLViewController()
+    func makeNSViewController(context: Context) -> MTLViewController<Link> {
+        let controller = MTLViewController<Link>()
+        controller.view.wantsLayer = true
         controller.view.layer = context.coordinator.screen
         controller.link = .some(context.coordinator.displaylink)
         controller.pass = .some(context.coordinator.events)
         return controller
     }
     @inlinable
-    func updateNSViewController(_ nsViewController: MTLViewController, context: Context) {
-        
+    func updateNSViewController(_ nsViewController: MTLViewController<Link>, context: Context) {
     }
     @inlinable
-    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: MTLViewController, context: Context) -> CGSize? {
-        guard case.some(let width) = proposal.width, 0 < width, case.some(let height) = proposal.height, 0 < height else {
-            return.none
+    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: MTLViewController<Link>, context: Context) -> CGSize? {
+        guard case .some(let width) = proposal.width, 0 < width, case .some(let height) = proposal.height, 0 < height else {
+            return .none
         }
         context.coordinator.screen.drawableSize = .init(width: width, height: height)
-        return.some(context.coordinator.screen.drawableSize)
+        return .some(context.coordinator.screen.drawableSize)
     }
 }
 #endif
 public func Exhibit(artwork: Artwork) -> some SwiftUI.View {
-    Canvas(artwork: artwork)
+    Canvas<MetalDisplayLink>(artwork: artwork)
+}
+public func Exhibit<Link: DisplayLink>(artwork: Artwork, link: Link.Type) -> some SwiftUI.View {
+    Canvas<Link>(artwork: artwork)
 }
