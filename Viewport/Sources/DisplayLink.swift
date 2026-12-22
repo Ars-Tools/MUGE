@@ -97,10 +97,10 @@ public final class InFlightGate: Sendable {
         }
     }
 
-    /// Encodes GPU completion signaling for `ticket` onto `commandBuffer`.
+    /// Signals `ticket` on `queue` after all previously committed `MTL4CommandBuffer`s complete.
     @inlinable
-    public func signal(_ commandBuffer: any MTLCommandBuffer, ticket: UInt64) {
-        commandBuffer.encodeSignalEvent(event, value: ticket)
+    public func signal(_ queue: any MTL4CommandQueue, ticket: UInt64) {
+        queue.signalEvent(event, value: ticket)
     }
 
     /// Releases `ticket` immediately on CPU if encoding is aborted before committing a command buffer.

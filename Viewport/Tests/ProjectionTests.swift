@@ -61,10 +61,10 @@ private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, la
     try verifyDisplayLinkClock(CoreVideoDisplayLink.self, layer: layer)
     #endif
 
-    guard let device = MTLCreateSystemDefaultDevice(),
-          let gate = InFlightGate(device: device, capacity: 2) else {
+    guard let context = Metal4Context(slotCount: 2) else {
         return
     }
+    let gate = context.gate
     let now = CMClock.hostTimeClock.time
     let t1 = try #require(gate.acquire(until: now))
     let t2 = try #require(gate.acquire(until: now))
@@ -77,4 +77,73 @@ private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, la
     #expect(t3 == 3)
     gate.cancel(t2)
     gate.cancel(t3)
+
+    let msl = """
+    #include <metal_stdlib>
+    using namespace metal;
+    vertex float4 vs_fill(uint vid [[vertex_id]]) {
+        float2 pos[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+        return float4(pos[vid], 0, 1);
+    }
+    fragment float4 fs_fill(constant float4 &color [[buffer(0)]]) {
+        return color;
+    }
+    """
+    let lib = try #require(context.makeLibrary(source: msl))
+    let pso = try #require(context.makeRenderPipeline(library: lib, vertex: "vs_fill", fragment: "fs_fill"))
+    let table = try #require(context.makeArgumentTable(maxBufferCount: 1))
+    let colorBuf = try #require(context.device.makeBuffer(length: 256, options: .storageModeShared))
+    colorBuf.contents().storeBytes(of: SIMD4<Float>(0.25, 0.5, 1.0, 1.0), as: SIMD4<Float>.self)
+    context.addResident(colorBuf)
+
+    let tex = try #require(context.renderOffscreen(width: 32, height: 32) { _, cmdBuf, target in
+        let pass = MTL4RenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        table.setAddress(colorBuf.gpuAddress, index: 0)
+        enc.setRenderPipelineState(pso)
+        enc.setArgumentTable(table, stages: .fragment)
+        enc.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        return true
+    })
+    var pixel = [UInt8](repeating: 0, count: 4)
+    tex.getBytes(&pixel, bytesPerRow: 128, from: MTLRegionMake2D(16, 16, 1, 1), mipmapLevel: 0)
+    // BGRA8: B = 255, G ~ 128, R ~ 64, A = 255
+    #expect(pixel[0] == 255)
+    #expect(abs(Int(pixel[1]) - 128) <= 2)
+    #expect(abs(Int(pixel[2]) - 64) <= 2)
+    #expect(pixel[3] == 255)
+
+    // Verify swapResident inside encode closure across slot retirement cycle without re-entrancy
+    let altBuf = try #require(context.device.makeBuffer(length: 256, options: .storageModeShared))
+    altBuf.contents().storeBytes(of: SIMD4<Float>(1.0, 0.0, 0.0, 1.0), as: SIMD4<Float>.self)
+    var swapped = false
+    for _ in 0..<3 {
+        let out = try #require(context.renderOffscreen(width: 16, height: 16) { slot, cmdBuf, target in
+            if !swapped {
+                context.swapResident(old: colorBuf, new: altBuf, retiringSlot: slot)
+                swapped = true
+            }
+            let pass = MTL4RenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return false }
+            table.setAddress(altBuf.gpuAddress, index: 0)
+            enc.setRenderPipelineState(pso)
+            enc.setArgumentTable(table, stages: .fragment)
+            enc.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            return true
+        })
+        out.getBytes(&pixel, bytesPerRow: 64, from: MTLRegionMake2D(8, 8, 1, 1), mipmapLevel: 0)
+        // BGRA8 for (1, 0, 0, 1): B = 0, G = 0, R = 255, A = 255
+        #expect(pixel[0] == 0)
+        #expect(pixel[1] == 0)
+        #expect(pixel[2] == 255)
+        #expect(pixel[3] == 255)
+    }
 }
