@@ -20,6 +20,32 @@ public enum OrbitCamera {
         return (projMat * viewMat, eye)
     }
 
+    public static func orthographic(
+        target: SIMD3<Float>,
+        azimuth: Float,
+        elevation: Float,
+        distance: Float = 6.0,
+        orthoHeight: Float = 2.6,
+        aspect: Float,
+        near: Float = 0.08,
+        far: Float = 20
+    ) -> (projection: simd_float4x4, eye: SIMD3<Float>) {
+        let clampedElev = max(-1.56, min(1.56, elevation))
+        let clampedDist = max(0.001, distance)
+        let eye = target + clampedDist * SIMD3<Float>(
+            cos(clampedElev) * sin(azimuth),
+            -cos(clampedElev) * cos(azimuth),
+            sin(clampedElev)
+        )
+
+        let viewMat = Self.lookAtRHZUp(eye: eye, center: target, up: SIMD3<Float>(0, 0, 1))
+        let height = max(0.05, orthoHeight)
+        let width = height * max(0.05, aspect)
+        let projMat = Self.orthoRHZO(width: width, height: height, nearZ: near, farZ: far)
+
+        return (projMat * viewMat, eye)
+    }
+
     private static func lookAtRHZUp(eye: SIMD3<Float>, center: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
         let f = simd_normalize(center - eye)
         let s = simd_normalize(simd_cross(f, up))
@@ -41,6 +67,19 @@ public enum OrbitCamera {
             SIMD4<Float>(0.0, ys, 0.0, 0.0),
             SIMD4<Float>(0.0, 0.0, zs, -1.0),
             SIMD4<Float>(0.0, 0.0, nearZ * zs, 0.0)
+        )
+    }
+
+    private static func orthoRHZO(width: Float, height: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
+        let xs = 2.0 / width
+        let ys = 2.0 / height
+        let zs = 1.0 / (nearZ - farZ)
+        let tz = nearZ * zs
+        return simd_float4x4(
+            SIMD4<Float>(xs, 0.0, 0.0, 0.0),
+            SIMD4<Float>(0.0, ys, 0.0, 0.0),
+            SIMD4<Float>(0.0, 0.0, zs, 0.0),
+            SIMD4<Float>(0.0, 0.0, tz, 1.0)
         )
     }
 }
