@@ -17,9 +17,9 @@ public struct GrayScottWE {
 extension GrayScottWE: Artwork {
     public func callAsFunction(as format: Format,
                                on queue: MTL4CommandQueue,
+                               using compiler: MTL4Compiler,
                                with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
         let device = queue.device
-        let compiler = try device.makeCompiler(descriptor: .init())
         let library = try compiler.device.makeDefaultLibrary(bundle: .module)
         
         // kernel 1

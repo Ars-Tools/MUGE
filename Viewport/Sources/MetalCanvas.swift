@@ -4,13 +4,18 @@ import Metal
 import QuartzCore
 import SwiftUI
 
-/// Minimal stateless helpers for headless offscreen `BGRA8` texture allocation and `CGImage` readback.
+/// Stateless helpers for headless offscreen texture allocation and `CGImage` readback.
 public enum MetalOffscreen {
-    public static func makeTexture(device: any MTLDevice, width: Int, height: Int) -> (any MTLTexture)? {
-        let w = max(16, width)
-        let h = max(16, height)
+    public static func makeTexture(
+        device: any MTLDevice,
+        width: Int,
+        height: Int,
+        pixelFormat: MTLPixelFormat = .bgra8Unorm
+    ) -> (any MTLTexture)? {
+        let w = max(1, width)
+        let h = max(1, height)
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
+            pixelFormat: pixelFormat,
             width: w,
             height: h,
             mipmapped: false
@@ -23,7 +28,16 @@ public enum MetalOffscreen {
     public static func makeCGImage(from texture: any MTLTexture) -> CGImage? {
         let width = texture.width
         let height = texture.height
-        guard width > 0, height > 0 else { return nil }
+        guard width > 0, height > 0, texture.storageMode != .private else { return nil }
+        let bitmapInfo: UInt32
+        switch texture.pixelFormat {
+        case .bgra8Unorm, .bgra8Unorm_srgb:
+            bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        case .rgba8Unorm, .rgba8Unorm_srgb:
+            bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        default:
+            return nil
+        }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         texture.getBytes(
             &pixels,
@@ -32,7 +46,6 @@ public enum MetalOffscreen {
             mipmapLevel: 0
         )
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
         return CGImage(
             width: width,
@@ -99,11 +112,14 @@ private final class SurfaceCoordinator<Link: DisplayLink> {
             return
         }
 
-        if layer.device !== device {
-            if let configure {
-                configure(layer)
-            } else {
-                configureDefaultMetalLayer(layer, device: device)
+        let deviceChanged = layer.device !== device
+        if deviceChanged {
+            configureDefaultMetalLayer(layer, device: device)
+        }
+        if let configure {
+            configure(layer)
+            if layer.device == nil {
+                layer.device = device
             }
         }
         if layer.contentsScale != scale {
@@ -113,7 +129,7 @@ private final class SurfaceCoordinator<Link: DisplayLink> {
             layer.drawableSize = pixelSize
         }
 
-        if let existing = displayLink, boundLayer === layer, activeSchedule == schedule {
+        if !deviceChanged, let existing = displayLink, boundLayer === layer, activeSchedule == schedule {
             if existing.preferredFrameRateRange != preferredFrameRateRange {
                 existing.preferredFrameRateRange = preferredFrameRateRange
             }
@@ -124,10 +140,12 @@ private final class SurfaceCoordinator<Link: DisplayLink> {
         }
 
         stop()
+        configureDefaultMetalLayer(layer, device: device)
         if let configure {
             configure(layer)
-        } else {
-            configureDefaultMetalLayer(layer, device: device)
+            if layer.device == nil {
+                layer.device = device
+            }
         }
         layer.contentsScale = scale
         layer.drawableSize = pixelSize
@@ -465,6 +483,8 @@ public class MetalLayerHostView: UIView {
 @MainActor
 public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
     private let coordinator = SurfaceCoordinator<Link>()
+    private var lifecycleObservers: [any NSObjectProtocol] = []
+    private var isForeground: Bool = true
     private var surface: CAMetalLayer? { layer as? CAMetalLayer }
 
     /// Active `DisplayLink` (`SynchroniseSource`) for external clock queries (`time`, `base`, `rate`, `sign`).
@@ -501,6 +521,44 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
 
     public init(frame frameRect: CGRect = .zero, linkType: Link.Type) {
         super.init(frame: frameRect)
+        _ = registerForTraitChanges([UITraitDisplayScale.self]) { (self: Self, _) in
+            self.syncDisplay()
+        }
+        let center = NotificationCenter.default
+        let bgNames: [Notification.Name] = [
+            UIScene.didEnterBackgroundNotification,
+            UIApplication.didEnterBackgroundNotification,
+        ]
+        let fgNames: [Notification.Name] = [
+            UIScene.willEnterForegroundNotification,
+            UIApplication.willEnterForegroundNotification,
+        ]
+        for name in bgNames {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let scene = note.object as? UIScene, let myScene = self.window?.windowScene, scene !== myScene {
+                        return
+                    }
+                    self.isForeground = false
+                    self.stopDisplay()
+                }
+            }
+            lifecycleObservers.append(token)
+        }
+        for name in fgNames {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let scene = note.object as? UIScene, let myScene = self.window?.windowScene, scene !== myScene {
+                        return
+                    }
+                    self.isForeground = true
+                    self.syncDisplay()
+                }
+            }
+            lifecycleObservers.append(token)
+        }
     }
 
     @available(*, unavailable)
@@ -520,6 +578,9 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
+        if let state = window?.windowScene?.activationState {
+            isForeground = (state == .foregroundActive || state == .foregroundInactive)
+        }
         syncDisplay()
     }
 
@@ -532,12 +593,21 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
         didSet { syncDisplay() }
     }
 
+    private func stopDisplay() {
+        let hadLink = coordinator.displayLink != nil
+        coordinator.stop()
+        if hadLink {
+            onDisplayLinkChange?(nil)
+        }
+    }
+
     private func syncDisplay() {
         let previousLink = coordinator.displayLink
-        let active = window != nil && !isHidden && !bounds.isEmpty
-        let scale = window?.traitCollection.displayScale ?? 1.0
+        let active = isForeground && window != nil && !isHidden && !bounds.isEmpty
+        let scale = window?.traitCollection.displayScale ?? traitCollection.displayScale
+        let effectiveScale = scale > 0 ? scale : 1.0
         let pixels = active
-            ? CGSize(width: ceil(bounds.width * scale), height: ceil(bounds.height * scale))
+            ? CGSize(width: ceil(bounds.width * effectiveScale), height: ceil(bounds.height * effectiveScale))
             : .zero
         coordinator.sync(
             layer: surface,
@@ -547,7 +617,7 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
             configure: configure,
             handler: handler,
             isActive: active,
-            scale: scale,
+            scale: effectiveScale,
             pixelSize: pixels
         )
         if coordinator.displayLink !== previousLink {
@@ -556,6 +626,10 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
     }
 
     isolated deinit {
+        let center = NotificationCenter.default
+        for token in lifecycleObservers {
+            center.removeObserver(token)
+        }
         coordinator.stop()
     }
 }

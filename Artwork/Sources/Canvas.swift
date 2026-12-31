@@ -36,7 +36,15 @@ final class MTLViewController<Link: DisplayLink>: UIViewController {
     @inlinable
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        screen?.frame = view.bounds
+        if let screen {
+            let scale = max(view.window?.traitCollection.displayScale ?? view.traitCollection.displayScale, 1.0)
+            screen.frame = view.bounds
+            screen.contentsScale = scale
+            screen.drawableSize = CGSize(
+                width: ceil(view.bounds.width * scale),
+                height: ceil(view.bounds.height * scale)
+            )
+        }
     }
     @inlinable
     override func viewDidAppear(_ animated: Bool) {
@@ -109,8 +117,7 @@ extension Canvas: UIViewControllerRepresentable {
         guard case .some(let width) = proposal.width, 0 < width, case .some(let height) = proposal.height, 0 < height else {
             return .none
         }
-        context.coordinator.screen.drawableSize = .init(width: width, height: height)
-        return .some(context.coordinator.screen.drawableSize)
+        return CGSize(width: width, height: height)
     }
 }
 #else
@@ -126,6 +133,18 @@ final class MTLViewController<Link: DisplayLink>: NSViewController {
         view.addGestureRecognizer(NSPanGestureRecognizer(target: self, action: #selector(recognise(gesture:))))
         view.addGestureRecognizer(NSRotationGestureRecognizer(target: self, action: #selector(recognise(gesture:))))
         view.addGestureRecognizer(NSMagnificationGestureRecognizer(target: self, action: #selector(recognise(gesture:))))
+    }
+    @inlinable
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        if let screen = view.layer as? CAMetalLayer {
+            let scale = max(view.window?.backingScaleFactor ?? 1.0, 1.0)
+            let pixels = view.convertToBacking(view.bounds).integral.size
+            screen.contentsScale = scale
+            if pixels.width > 0 && pixels.height > 0 {
+                screen.drawableSize = pixels
+            }
+        }
     }
     @inlinable
     override func viewDidAppear() {
@@ -197,8 +216,7 @@ extension Canvas: NSViewControllerRepresentable {
         guard case .some(let width) = proposal.width, 0 < width, case .some(let height) = proposal.height, 0 < height else {
             return .none
         }
-        context.coordinator.screen.drawableSize = .init(width: width, height: height)
-        return .some(context.coordinator.screen.drawableSize)
+        return CGSize(width: width, height: height)
     }
 }
 #endif

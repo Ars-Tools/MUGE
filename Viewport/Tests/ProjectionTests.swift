@@ -17,6 +17,63 @@ import Viewport
     #expect(mesh.vertices.count == 24)
 }
 
+@Test func perspectiveHeightDragTracksScreenAcrossDistances() throws {
+    let target = SIMD3<Float>(1.0, -0.5, 1.2)
+    let size = CGSize(width: 800, height: 500)
+    let distances: [Float] = [3.0, 10.0, 25.0]
+    let sample = SIMD3<Double>(1.25, -0.2, 1.4)
+    let dragPixels: CGFloat = 24.0
+
+    var deltas: [Double] = []
+    for distance in distances {
+        let cam = OrbitCamera.view(
+            target: target,
+            azimuth: 0.5,
+            elevation: 0.45,
+            distance: distance,
+            aspect: Float(size.width / size.height),
+            near: 0.08,
+            far: max(64.0, distance * 3.0)
+        )
+        let vp = ViewportProjection(size: size, matrix: cam.projection)
+        let p0 = try #require(vp.point(sample))
+        let z1 = vp.height(from: sample, translation: dragPixels)
+        let moved = SIMD3<Double>(sample.x, sample.y, z1)
+        let p1 = try #require(vp.point(moved))
+        #expect(abs((p1.y - p0.y) - dragPixels) < 1e-2)
+        deltas.append(z1 - sample.z)
+
+        // Verify C0 continuity across shallow -> top-down elevation sweep
+        var prevZ = vp.height(from: sample, translation: dragPixels)
+        for step in 1...20 {
+            let elev = 0.45 + Float(step) * (1.10 / 20.0)
+            let sweepCam = OrbitCamera.view(
+                target: target,
+                azimuth: 0.5,
+                elevation: elev,
+                distance: distance,
+                aspect: Float(size.width / size.height),
+                near: 0.08,
+                far: max(64.0, distance * 3.0)
+            )
+            let sweepVP = ViewportProjection(size: size, matrix: sweepCam.projection)
+            let nextZ = sweepVP.height(from: sample, translation: dragPixels)
+            #expect(nextZ.isFinite)
+            // No abrupt cliff jump between adjacent 0.055 rad elevation steps
+            #expect(abs(nextZ - prevZ) < Double(distance) * 0.5)
+            prevZ = nextZ
+        }
+
+        // Eye-plane point (origin.w == 0) must return finite unchanged z without NaN
+        let eyeZ = vp.height(from: SIMD3<Double>(cam.eye), translation: dragPixels)
+        #expect(eyeZ == Double(cam.eye.z))
+    }
+
+    // World delta must scale monotonically with camera distance (no 7.44m cliff!)
+    #expect(abs(deltas[1]) > abs(deltas[0]) * 2.5)
+    #expect(abs(deltas[2]) > abs(deltas[1]) * 2.0)
+}
+
 private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, layer: CAMetalLayer) throws {
     let link = try Link(
         layer: layer,
@@ -76,11 +133,17 @@ private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, la
     #expect(t2 == 2)
     // Capacity saturated and deadline already reached -> non-blocking nil
     #expect(gate.acquire(until: now) == nil)
+    // Out-of-order cancel(t2) while t1 is still in-flight MUST NOT advance signaledValue or unblock slot 0!
+    gate.cancel(t2)
+    #expect(gate.event.signaledValue == 0)
+    #expect(gate.acquire(until: now) == nil)
+    // Once t1 completes/cancels, both t1 and t2 drain contiguously to watermark 2
     gate.cancel(t1)
+    #expect(gate.event.signaledValue == 2)
     let t3 = try #require(gate.acquire(until: CMClock.hostTimeClock.time + CMTime(value: 50, timescale: 1_000)))
     #expect(t3 == 3)
-    gate.cancel(t2)
     gate.cancel(t3)
+    #expect(gate.event.signaledValue == 3)
 
     let msl = """
     #include <metal_stdlib>
@@ -93,8 +156,15 @@ private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, la
         return color;
     }
     """
-    let lib = try #require(context.makeLibrary(source: msl))
-    let pso = try #require(context.makeRenderPipeline(library: lib, vertex: "vs_fill", fragment: "fs_fill"))
+    weak var weakCompiler: AnyObject?
+    let pso: any MTLRenderPipelineState = try autoreleasepool {
+        try context.withCompiler(label: "Viewport.Test.Init") { compiler in
+            weakCompiler = compiler
+            let lib = try #require(context.makeLibrary(source: msl, compiler: compiler))
+            return try #require(context.makeRenderPipeline(library: lib, vertex: "vs_fill", fragment: "fs_fill", compiler: compiler))
+        }
+    }
+    #expect(weakCompiler == nil, "Transient MTL4Compiler must be released after withCompiler scope")
     let table = try #require(context.makeArgumentTable(maxBufferCount: 1))
     let colorBuf = try #require(context.device.makeBuffer(length: 256, options: .storageModeShared))
     colorBuf.contents().storeBytes(of: SIMD4<Float>(0.25, 0.5, 1.0, 1.0), as: SIMD4<Float>.self)
@@ -150,4 +220,30 @@ private func verifyDisplayLinkClock<Link: DisplayLink>(_ linkType: Link.Type, la
         #expect(pixel[2] == 255)
         #expect(pixel[3] == 255)
     }
+
+    // Verify aborted encode (returning false) + sub-16px offscreen texture + outside-encode swapResident
+    let aborted = context.renderOffscreen(width: 4, height: 4) { _, _, target in
+        #expect(target.width == 4 && target.height == 4)
+        return false
+    }
+    #expect(aborted == nil)
+    let thirdBuf = try #require(context.device.makeBuffer(length: 256, options: .storageModeShared))
+    thirdBuf.contents().storeBytes(of: SIMD4<Float>(0.0, 1.0, 0.0, 1.0), as: SIMD4<Float>.self)
+    context.swapResident(old: altBuf, new: thirdBuf)
+    let smallOut = try #require(context.renderOffscreen(width: 4, height: 4) { _, cmdBuf, target in
+        #expect(target.width == 4 && target.height == 4)
+        let pass = MTL4RenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        table.setAddress(thirdBuf.gpuAddress, index: 0)
+        enc.setRenderPipelineState(pso)
+        enc.setArgumentTable(table, stages: .fragment)
+        enc.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        return true
+    })
+    smallOut.getBytes(&pixel, bytesPerRow: 16, from: MTLRegionMake2D(2, 2, 1, 1), mipmapLevel: 0)
+    #expect(pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 && pixel[3] == 255)
 }

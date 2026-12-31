@@ -67,11 +67,19 @@ public protocol DisplayLink: AnyObject, SynchroniseSource {
 
 // MARK: - Hardware-Signaled In-Flight GPU Slot Pacer (`MTLSharedEvent`)
 
-/// Lock-free, allocation-free GPU ring-buffer pacer backed by `MTLSharedEvent` and bounded by `DisplayFrame.deadline`.
+/// Allocation-free GPU ring-buffer pacer backed by `MTLSharedEvent` and bounded by `DisplayFrame.deadline`.
+///
+/// Tickets are strictly monotonic (`1, 2, 3, ...`). Aborted tickets never advance `event.signaledValue`
+/// past earlier in-flight GPU tickets, preventing premature `MTL4CommandAllocator.reset()` or residency retirement.
 public final class InFlightGate: Sendable {
+    private struct State {
+        var nextTicket: UInt64 = 1
+        var cancelled: Set<UInt64> = []
+    }
+
     public let event: any MTLSharedEvent
     public let capacity: UInt64
-    private let nextTicket = Mutex<UInt64>(1)
+    private let state = Mutex<State>(State())
 
     public init?(device: any MTLDevice, capacity: Int = 3) {
         guard let shared = device.makeSharedEvent() else { return nil }
@@ -82,18 +90,26 @@ public final class InFlightGate: Sendable {
     /// Acquires the next monotonic GPU ticket, waiting at most until `deadline` if `capacity` frames are already in flight.
     /// Returns `nil` without stalling past `deadline` if the GPU remains saturated.
     public func acquire(until deadline: CMTime) -> UInt64? {
-        nextTicket.withLock { ticket in
+        state.withLock { s in
+            let ticket = s.nextTicket
             if ticket > capacity {
-                let now = CMClock.hostTimeClock.time
-                let remainingSeconds = max(0.0, (deadline - now).seconds)
-                let timeoutMS = UInt64(min(remainingSeconds * 1_000.0, Double(UInt64.max)))
-                guard event.wait(untilSignaledValue: ticket - capacity, timeoutMS: timeoutMS) else {
-                    return nil
+                let target = ticket - capacity
+                var gpuTarget = target
+                while gpuTarget > 0 && s.cancelled.contains(gpuTarget) {
+                    gpuTarget &-= 1
                 }
+                if gpuTarget > 0 {
+                    let now = CMClock.hostTimeClock.time
+                    let remainingSeconds = max(0.0, (deadline - now).seconds)
+                    let timeoutMS = UInt64(min(remainingSeconds * 1_000.0, Double(UInt64.max)))
+                    guard event.wait(untilSignaledValue: gpuTarget, timeoutMS: timeoutMS) else {
+                        return nil
+                    }
+                }
+                advanceSignaledWatermark(&s)
             }
-            let acquired = ticket
-            ticket &+= 1
-            return acquired
+            s.nextTicket = ticket &+ 1
+            return ticket
         }
     }
 
@@ -103,10 +119,27 @@ public final class InFlightGate: Sendable {
         queue.signalEvent(event, value: ticket)
     }
 
-    /// Releases `ticket` immediately on CPU if encoding is aborted before committing a command buffer.
+    /// Releases `ticket` safely on CPU when encoding is aborted without a command queue submission.
+    /// Never advances `event.signaledValue` past earlier tickets that are still executing on the GPU.
     public func cancel(_ ticket: UInt64) {
-        if event.signaledValue < ticket {
-            event.signaledValue = ticket
+        state.withLock { s in
+            guard ticket > event.signaledValue else { return }
+            s.cancelled.insert(ticket)
+            advanceSignaledWatermark(&s)
+        }
+    }
+
+    private func advanceSignaledWatermark(_ s: inout State) {
+        let current = event.signaledValue
+        if !s.cancelled.isEmpty {
+            s.cancelled = s.cancelled.filter { $0 > current }
+        }
+        var watermark = current
+        while s.cancelled.remove(watermark &+ 1) != nil {
+            watermark &+= 1
+        }
+        if watermark > current {
+            event.signaledValue = watermark
         }
     }
 }
@@ -116,7 +149,8 @@ public final class InFlightGate: Sendable {
 public final class MetalDisplayLink: DisplayLink {
     private final class DelegateProxy: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
         let handler: @Sendable (DisplayFrame) -> Void
-        var runLoop: CFRunLoop?
+        var dedicatedRunLoop: CFRunLoop?
+        let paused = Atomic<Bool>(false)
         let stopped = Atomic<Bool>(false)
 
         init(handler: @escaping @Sendable (DisplayFrame) -> Void) {
@@ -125,21 +159,25 @@ public final class MetalDisplayLink: DisplayLink {
         }
 
         func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
-            guard !stopped.load(ordering: .acquiring) else { return }
+            guard !stopped.load(ordering: .acquiring),
+                  !paused.load(ordering: .acquiring) else { return }
             let presentation = CMTime(seconds: update.targetPresentationTimestamp, preferredTimescale: 1_000_000_000)
             let deadline = CMTime(seconds: update.targetTimestamp, preferredTimescale: 1_000_000_000)
             handler(DisplayFrame(drawable: update.drawable, presentation: presentation, deadline: deadline))
         }
     }
 
-    private struct ClockState {
+    private struct ClockState: @unchecked Sendable {
         var epoch: CMTime
         var pausedAt: CMTime?
+        var range: CAFrameRateRange
+        var runLoop: CFRunLoop?
         var invalidated: Bool = false
     }
 
     nonisolated(unsafe) private let link: CAMetalDisplayLink
     private let proxy: DelegateProxy
+    private let schedule: DisplayLinkSchedule
     private let state: Mutex<ClockState>
 
     public init(
@@ -157,41 +195,67 @@ public final class MetalDisplayLink: DisplayLink {
 
         self.link = displayLink
         self.proxy = proxy
-        self.state = Mutex(ClockState(epoch: now, pausedAt: nil))
+        self.schedule = schedule
+        self.state = Mutex(ClockState(epoch: now, pausedAt: nil, range: preferredFrameRateRange, runLoop: nil))
 
         switch schedule {
         case .main:
+            let mainRL = CFRunLoopGetMain()
+            state.withLock { $0.runLoop = mainRL }
             if Thread.isMainThread {
                 displayLink.add(to: .main, forMode: .common)
             } else {
                 nonisolated(unsafe) let dl = displayLink
-                RunLoop.main.perform(inModes: [.common]) {
+                CFRunLoopPerformBlock(mainRL, CFRunLoopMode.commonModes.rawValue) { [weak proxy] in
+                    guard let proxy, !proxy.stopped.load(ordering: .acquiring) else { return }
+                    if proxy.paused.load(ordering: .acquiring) {
+                        dl.isPaused = true
+                    }
                     dl.add(to: .main, forMode: .common)
                 }
+                CFRunLoopWakeUp(mainRL)
             }
         case .dedicated:
-            let ready = DispatchSemaphore(value: 0)
+            let ready = Atomic<Bool>(false)
             nonisolated(unsafe) let dl = displayLink
             let thread = Thread {
                 let rl = RunLoop.current
-                proxy.runLoop = rl.getCFRunLoop()
+                proxy.dedicatedRunLoop = rl.getCFRunLoop()
                 let keepAlive = Port()
                 rl.add(keepAlive, forMode: .common)
                 dl.add(to: rl, forMode: .common)
-                ready.signal()
+                ready.store(true, ordering: .releasing)
                 while !proxy.stopped.load(ordering: .acquiring) {
                     autoreleasepool {
                         _ = rl.run(mode: .default, before: .distantFuture)
                     }
                 }
-                dl.remove(from: rl, forMode: .common)
+                dl.invalidate()
                 rl.remove(keepAlive, forMode: .common)
             }
             thread.name = "ars.muge.metal-display-link"
             thread.qualityOfService = .userInteractive
             thread.start()
-            ready.wait()
+            while !ready.load(ordering: .acquiring) {
+                Thread.sleep(forTimeInterval: 0.000_1)
+            }
+            let cfRL = proxy.dedicatedRunLoop
+            state.withLock { $0.runLoop = cfRL }
         }
+    }
+
+    private func performOnOwningRunLoop(_ work: @escaping @Sendable () -> Void) {
+        let cfRL = state.withLock { $0.invalidated ? nil : $0.runLoop }
+        guard let cfRL else { return }
+        if schedule == .main && Thread.isMainThread {
+            work()
+            return
+        }
+        let mode: CFTypeRef = schedule == .main
+            ? CFRunLoopMode.commonModes.rawValue
+            : CFRunLoopMode.defaultMode.rawValue
+        CFRunLoopPerformBlock(cfRL, mode, work)
+        CFRunLoopWakeUp(cfRL)
     }
 
     public var sign: CMTime {
@@ -226,33 +290,66 @@ public final class MetalDisplayLink: DisplayLink {
                 s.pausedAt = newValue ? now : nil
                 return true
             }
-            if changed {
-                link.isPaused = newValue
+            guard changed else { return }
+            proxy.paused.store(newValue, ordering: .releasing)
+            nonisolated(unsafe) let dl = link
+            let proxyRef = proxy
+            performOnOwningRunLoop {
+                guard !proxyRef.stopped.load(ordering: .acquiring) else { return }
+                dl.isPaused = newValue
             }
         }
     }
 
     public var preferredFrameRateRange: CAFrameRateRange {
-        get { link.preferredFrameRateRange }
-        set { link.preferredFrameRateRange = newValue }
+        get { state.withLock { $0.range } }
+        set {
+            let changed = state.withLock { s -> Bool in
+                guard !s.invalidated, s.range != newValue else { return false }
+                s.range = newValue
+                return true
+            }
+            guard changed else { return }
+            nonisolated(unsafe) let dl = link
+            let proxyRef = proxy
+            performOnOwningRunLoop {
+                guard !proxyRef.stopped.load(ordering: .acquiring) else { return }
+                dl.preferredFrameRateRange = newValue
+            }
+        }
     }
 
     public func invalidate() {
-        let shouldInvalidate = state.withLock { s -> Bool in
-            guard !s.invalidated else { return false }
+        let cfRL: CFRunLoop? = state.withLock { s in
+            guard !s.invalidated else { return nil }
             let now = CMClock.hostTimeClock.time
             s.invalidated = true
             if s.pausedAt == nil {
                 s.pausedAt = now
                 s.epoch = now
             }
-            return true
+            return s.runLoop
         }
-        guard shouldInvalidate else { return }
+        guard cfRL != nil else { return }
         proxy.stopped.store(true, ordering: .releasing)
-        link.invalidate()
-        if let rl = proxy.runLoop {
-            CFRunLoopStop(rl)
+        switch schedule {
+        case .main:
+            nonisolated(unsafe) let dl = link
+            if Thread.isMainThread {
+                dl.invalidate()
+            } else if let cfRL {
+                CFRunLoopPerformBlock(cfRL, CFRunLoopMode.commonModes.rawValue) {
+                    dl.invalidate()
+                }
+                CFRunLoopWakeUp(cfRL)
+            }
+        case .dedicated:
+            if let cfRL {
+                CFRunLoopPerformBlock(cfRL, CFRunLoopMode.defaultMode.rawValue) {
+                    CFRunLoopStop(cfRL)
+                }
+                CFRunLoopWakeUp(cfRL)
+            }
         }
     }
 
@@ -438,17 +535,17 @@ public final class CoreVideoDisplayLink: DisplayLink {
             deadline = outputHost
         }
 
-        let hostSeconds = nowHost.seconds
+        let outputSeconds = outputHost.seconds
         let shouldScheduleMain: Bool? = state.withLock { s in
             guard !s.invalidated, s.pausedTime == nil else { return nil }
             let targetFPS = s.range.preferred ?? s.range.maximum
             if targetFPS > 0 {
                 let minInterval = 0.85 / Double(targetFPS)
-                if hostSeconds - s.lastDispatchHostSeconds < minInterval {
+                if outputSeconds - s.lastDispatchHostSeconds < minInterval {
                     return nil
                 }
             }
-            s.lastDispatchHostSeconds = hostSeconds
+            s.lastDispatchHostSeconds = outputSeconds
             switch schedule {
             case .dedicated:
                 return false

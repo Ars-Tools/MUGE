@@ -1,13 +1,13 @@
 //
-//  Bézier.swift
+//  Bezier.swift
 //  MUGE
 //
 //  Created by Kota on 5/28/26.
 //
 
+import Accelerate
 @preconcurrency import Artwork
 @preconcurrency import Metal
-import Accelerate
 import simd
 
 public enum Bézier: Sendable {
@@ -17,13 +17,23 @@ public enum Bézier: Sendable {
         var p₂: SIMD2<Float64> { get set }
         var p₃: SIMD2<Float64> { get set }
     }
+
     public struct Curve: Bézier.CurveProtocol, BitwiseCopyable {
         public var p₀: SIMD2<Float64>
         public var p₁: SIMD2<Float64>
         public var p₂: SIMD2<Float64>
         public var p₃: SIMD2<Float64>
+
+        @inlinable
+        public init(p₀: SIMD2<Float64>, p₁: SIMD2<Float64>, p₂: SIMD2<Float64>, p₃: SIMD2<Float64>) {
+            self.p₀ = p₀
+            self.p₁ = p₁
+            self.p₂ = p₂
+            self.p₃ = p₃
+        }
     }
 }
+
 extension Bézier.Curve {
     public static let preview: Self = .init(p₀: .init(-0.9, -0.9),
                                             p₁: .init(-0.9,  0.9),
@@ -34,12 +44,14 @@ extension Bézier.Curve {
                                             p₂: .init( 0.9,  0.9),
                                             p₃: .init(-0.9,  0.9))
 }
+
 extension Bézier.CurveProtocol {
     @inlinable
     package var 𝐩: simd_float4x2 {
         .init(columns: (.init(p₀), .init(p₁), .init(p₂), .init(p₃)))
     }
 }
+
 extension Bézier.CurveProtocol {
     @_disfavoredOverload
     @inlinable
@@ -52,33 +64,46 @@ extension Bézier.CurveProtocol {
             return m * SIMD4<Float64>(s² * s, s² * t, s * t², t * t²)
         }
     }
+
     @inlinable
     public func point(at t: some AccelerateBuffer<Float64>) -> Array<SIMD2<Float64>> {
-        .init(unsafeUninitializedCapacity: 3 * t.count) {
-            $1 = $0.withMemoryRebound(to: Float64.self) {
-                let count = t.count
-                
-                vDSP.add(-1, t, result: &$0[2*count..<3*count])
-                
-                vDSP.square($0[2*count..<3*count], result: &$0[3*count..<4*count])
-                vDSP.square(t, result: &$0[5*count..<6*count])
-                
-                vDSP.multiply($0[2*count..<3*count], $0[5*count..<6*count], result: &$0[4*count..<5*count])
-                vDSP.multiply($0[2*count..<3*count], $0[3*count..<4*count], result: &$0[2*count..<3*count])
-                vDSP.multiply(t, $0[3*count..<4*count], result: &$0[3*count..<4*count])
-                vDSP.multiply(t, $0[5*count..<6*count], result: &$0[5*count..<6*count])
-                
-                dgemm_("N", "T",
-                       withUnsafePointer(to: 2, \.self), withUnsafePointer(to: count, \.self), withUnsafePointer(to: 4, \.self),
-                       withUnsafePointer(to: 1.0, \.self),
-                       withUnsafeBytes(of: simd_double4x2(-p₀, 3 * p₁, -3 * p₂, p₃), \.self).withMemoryRebound(to: Float64.self, \.baseAddress), withUnsafePointer(to: MemoryLayout<SIMD2<Float64>>.stride / MemoryLayout<Float64>.stride, \.self),
-                       $0.baseAddress.flatMap { $0.advanced(by: 2 * count) }, withUnsafePointer(to: count, \.self),
-                       withUnsafePointer(to: 0.0, \.self),
-                       $0.baseAddress.flatMap { $0.advanced(by: 0 * count) }, withUnsafePointer(to: 2, \.self))
+        let count = t.count
+        guard count > 0 else { return [] }
+        return .init(unsafeUninitializedCapacity: 3 * count) { outBuf, initializedCount in
+            initializedCount = outBuf.withMemoryRebound(to: Float64.self) { work in
+                vDSP.add(-1, t, result: &work[2 * count ..< 3 * count])
+                vDSP.square(work[2 * count ..< 3 * count], result: &work[3 * count ..< 4 * count])
+                vDSP.square(t, result: &work[5 * count ..< 6 * count])
+
+                vDSP.multiply(work[2 * count ..< 3 * count], work[5 * count ..< 6 * count], result: &work[4 * count ..< 5 * count])
+                vDSP.multiply(work[2 * count ..< 3 * count], work[3 * count ..< 4 * count], result: &work[2 * count ..< 3 * count])
+                vDSP.multiply(t, work[3 * count ..< 4 * count], result: &work[3 * count ..< 4 * count])
+                vDSP.multiply(t, work[5 * count ..< 6 * count], result: &work[5 * count ..< 6 * count])
+
+                var mRows: Int = 2
+                var nCols: Int = count
+                var kInner: Int = 4
+                var alpha: Float64 = 1.0
+                var beta: Float64 = 0.0
+                var lda: Int = MemoryLayout<SIMD2<Float64>>.stride / MemoryLayout<Float64>.stride
+                var ldb: Int = count
+                var ldc: Int = 2
+                let controlMatrix = simd_double4x2(-p₀, 3 * p₁, -3 * p₂, p₃)
+                withUnsafeBytes(of: controlMatrix) { matBytes in
+                    guard let matPtr = matBytes.baseAddress?.assumingMemoryBound(to: Float64.self),
+                          let bPtr = work.baseAddress?.advanced(by: 2 * count),
+                          let cPtr = work.baseAddress else { return }
+                    "N".withCString { transA in
+                        "T".withCString { transB in
+                            dgemm_(transA, transB, &mRows, &nCols, &kInner, &alpha, matPtr, &lda, bPtr, &ldb, &beta, cPtr, &ldc)
+                        }
+                    }
+                }
                 return count
             }
         }
     }
+
     @inlinable
     public func point(at t: Float64) -> SIMD2<Float64> {
         let s = 1 - t
@@ -86,96 +111,94 @@ extension Bézier.CurveProtocol {
         let s² = s * s
         return matrix_double4x2(p₀, 3 * p₁, 3 * p₂, p₃) * SIMD4<Float64>(s² * s, s² * t, s * t², t * t²)
     }
+
     @inlinable
     func tangent(at τ: Float64) -> SIMD2<Float64> {
         let Δ = simd_double3x2(p₁, p₂, p₃) - simd_double3x2(p₀, p₁, p₂)
         let u = 1 - τ
         return 3 * Δ * SIMD3<Float64>(u * u, 2 * u * τ, τ * τ)
     }
+
     @inlinable
     func tangent_length(at τ: Float64) -> Float64 {
         simd_length(tangent(at: τ))
     }
+
     @inlinable
     func tangent(length: UnsafeBufferPointer<Float64>, result: UnsafeMutableBufferPointer<Float64>) {
         let count = length.count
+        guard count > 0 else { return }
         precondition(count <= result.count)
-        withUnsafeTemporaryAllocation(of: Float64.self, capacity: 5 * count) {
-            vDSP.add(-1, length[0..<count], result: &$0[3*count..<4*count])
-            vDSP.square($0[3*count..<4*count], result: &$0[2*count..<3*count])
-            vDSP.multiply(length[0..<count], $0[3*count..<4*count], result: &$0[3*count..<4*count])
-            vDSP.square(length[0..<count], result: &$0[4*count..<5*count])
-            dgemm_("N", "T",
-                   withUnsafePointer(to: count, \.self),
-                   withUnsafePointer(to: 2, \.self),
-                   withUnsafePointer(to: 3, \.self),
-                   withUnsafePointer(to: 3.0, \.self),
-                   $0.baseAddress.flatMap { $0.advanced(by: 2 * count) }, withUnsafePointer(to: count, \.self),
-                   withUnsafeBytes(of: simd_double3x2(p₁, 2 * p₁, p₃) - simd_double3x2(p₀, 2 * p₂, p₂), \.self).withMemoryRebound(to: Float64.self, \.baseAddress), withUnsafePointer(to: MemoryLayout<SIMD2<Float64>>.stride / MemoryLayout<Float64>.stride, \.self),
-                   withUnsafePointer(to: 0.0, \.self),
-                   $0.baseAddress.flatMap { $0.advanced(by: 0 * count) }, withUnsafePointer(to: count, \.self))
-            vDSP.hypot($0[0*count..<1*count],
-                       $0[1*count..<2*count],
-                       result: &result[0..<count])
+        withUnsafeTemporaryAllocation(of: Float64.self, capacity: 5 * count) { work in
+            vDSP.add(-1, length[0 ..< count], result: &work[3 * count ..< 4 * count])
+            vDSP.square(work[3 * count ..< 4 * count], result: &work[2 * count ..< 3 * count])
+            vDSP.multiply(length[0 ..< count], work[3 * count ..< 4 * count], result: &work[3 * count ..< 4 * count])
+            vDSP.square(length[0 ..< count], result: &work[4 * count ..< 5 * count])
+
+            var mRows: Int = count
+            var nCols: Int = 2
+            var kInner: Int = 3
+            var alpha: Float64 = 3.0
+            var beta: Float64 = 0.0
+            var lda: Int = count
+            var ldb: Int = MemoryLayout<SIMD2<Float64>>.stride / MemoryLayout<Float64>.stride
+            var ldc: Int = count
+            let deltaMatrix = simd_double3x2(p₁, 2 * p₁, p₃) - simd_double3x2(p₀, 2 * p₂, p₂)
+            withUnsafeBytes(of: deltaMatrix) { matBytes in
+                guard let bPtr = matBytes.baseAddress?.assumingMemoryBound(to: Float64.self),
+                      let aPtr = work.baseAddress?.advanced(by: 2 * count),
+                      let cPtr = work.baseAddress else { return }
+                "N".withCString { transA in
+                    "T".withCString { transB in
+                        dgemm_(transA, transB, &mRows, &nCols, &kInner, &alpha, aPtr, &lda, bPtr, &ldb, &beta, cPtr, &ldc)
+                    }
+                }
+            }
+            vDSP.hypot(work[0 * count ..< 1 * count],
+                       work[1 * count ..< 2 * count],
+                       result: &result[0 ..< count])
         }
-//        withUnsafeTemporaryAllocation(of: Float64.self, capacity: 5 * count) {
-//            guard case.some(let q) = query.baseAddress, case.some(let r) = result.baseAddress, case.some(let y) = $0.baseAddress else { return }
-//            let x = y.advanced(by: 2 * count)
-//            vDSP_vsaddD(q, 1, withUnsafePointer(to: -1.0, \.self), x, 1, .init(count))
-//            vDSP_vmulD(x, 1, q, 1, x.advanced(by: count), 1, .init(count))
-//            vDSP_vsqD(x, 1, x, 1, .init(count))
-//            vDSP_vsqD(q, 1, x.advanced(by: 2 * count), 1, .init(count))
-//            [p₁ - p₀, -2 * (p₂ - p₁), p₃ - p₂].withUnsafeBytes {
-//                dgemm_("N", "T",
-//                       withUnsafePointer(to: count, \.self),
-//                       withUnsafePointer(to: 2, \.self),
-//                       withUnsafePointer(to: 3, \.self),
-//                       withUnsafePointer(to: 3.0, \.self),
-//                       .some(x), withUnsafePointer(to: count, \.self),
-//                       $0.withMemoryRebound(to: Float64.self, \.baseAddress), withUnsafePointer(to: 2, \.self),
-//                       withUnsafePointer(to: 0.0, \.self),
-//                       .some(y), withUnsafePointer(to: count, \.self))
-//            }
-//            vDSP_vdistD(y.advanced(by: 0 * count), 1,
-//                        y.advanced(by: 1 * count), 1,
-//                        r, 1,
-//                        .init(count))
-//        }
     }
+
     @inlinable
     func length(in range: ClosedRange<Float64>, integrator: Quadrature.Integrator = .qng) -> Float64 {
         switch Quadrature(integrator: integrator).integrate(over: range, integrand: tangent(length:result:)) {
-        case.success(let output):
+        case .success(let output):
             output.integralResult
-        case.failure:
+        case .failure:
             range.upperBound - range.lowerBound
         }
     }
+
     @inlinable
     public var length: Float64 {
-        length(in: 0...1)
+        length(in: 0 ... 1)
     }
 }
+
 extension Bézier {
     @usableFromInline
     static func RenderPipelineState(format: MTLPixelFormat, with compiler: some MTL4Compiler) throws -> some MTLRenderPipelineState {
         let library = try compiler.device.makeDefaultLibrary(bundle: .module)
         let descriptor = MTL4MeshRenderPipelineDescriptor()
-//        descriptor.maxTotalThreadsPerMeshThreadgroup = 64
+        descriptor.colorAttachments[0].pixelFormat = format
+        descriptor.maxTotalThreadsPerMeshThreadgroup = 64
         descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = true
-        descriptor.meshFunctionDescriptor = MTL4LibraryFunctionDescriptor()
-        if case.some(let descriptor) = descriptor.meshFunctionDescriptor as?MTL4LibraryFunctionDescriptor {
-            descriptor.library = library
-            descriptor.name = "bezier_thin_vs"
-        }
-        descriptor.fragmentFunctionDescriptor = MTL4LibraryFunctionDescriptor()
-        if case.some(let descriptor) = descriptor.fragmentFunctionDescriptor as?MTL4LibraryFunctionDescriptor {
-            descriptor.library = library
-            descriptor.name = "beier_thin_fs"
-        }
+
+        let meshFn = MTL4LibraryFunctionDescriptor()
+        meshFn.library = library
+        meshFn.name = "bezier_thin_ms"
+        descriptor.meshFunctionDescriptor = meshFn
+
+        let fragFn = MTL4LibraryFunctionDescriptor()
+        fragFn.library = library
+        fragFn.name = "bezier_thin_fs"
+        descriptor.fragmentFunctionDescriptor = fragFn
+
         return try compiler.makeRenderPipelineState(descriptor: descriptor)
     }
 }
+
 extension Bézier {
     @usableFromInline
     enum Error: Swift.Error {
@@ -183,72 +206,79 @@ extension Bézier {
         case noArgumentTableAllocated
     }
 }
+
 extension Bézier {
     @usableFromInline
-    struct Kernel: Sendable {
-        @usableFromInline let state: MTLRenderPipelineState
-        @usableFromInline let extra: MTLBuffer
-        @usableFromInline let table: MTL4ArgumentTable
+    struct Kernel: @unchecked Sendable {
+        @usableFromInline let state: any MTLRenderPipelineState
+        @usableFromInline let extra: any MTLBuffer
+        @usableFromInline let table: any MTL4ArgumentTable
     }
 }
+
 extension Bézier.Kernel {
     @usableFromInline
-    init(instance count: Int, format: MTLPixelFormat, with compiler: MTL4Compiler, in residency: MTLResidencySet) throws {
+    init(instance count: Int, format: MTLPixelFormat, with compiler: any MTL4Compiler, in residency: any MTLResidencySet) throws {
+        let safeCount = Swift.max(0, count)
         let library = try compiler.device.makeDefaultLibrary(bundle: .module)
         let descriptor = MTL4MeshRenderPipelineDescriptor()
         descriptor.colorAttachments[0].pixelFormat = format
         descriptor.maxTotalThreadsPerMeshThreadgroup = 64
         descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = true
-        descriptor.meshFunctionDescriptor = MTL4LibraryFunctionDescriptor()
-        if case.some(let descriptor) = descriptor.meshFunctionDescriptor as?MTL4LibraryFunctionDescriptor {
-            descriptor.library = library
-            descriptor.name = "bezier_thin_ms"
-        }
-        descriptor.fragmentFunctionDescriptor = MTL4LibraryFunctionDescriptor()
-        if case.some(let descriptor) = descriptor.fragmentFunctionDescriptor as?MTL4LibraryFunctionDescriptor {
-            descriptor.library = library
-            descriptor.name = "bezier_thin_fs"
-        }
+
+        let meshFn = MTL4LibraryFunctionDescriptor()
+        meshFn.library = library
+        meshFn.name = "bezier_thin_ms"
+        descriptor.meshFunctionDescriptor = meshFn
+
+        let fragFn = MTL4LibraryFunctionDescriptor()
+        fragFn.library = library
+        fragFn.name = "bezier_thin_fs"
+        descriptor.fragmentFunctionDescriptor = fragFn
+
         state = try compiler.makeRenderPipelineState(descriptor: descriptor)
         table = try compiler.device.makeArgumentTable(descriptor: .init(maxBufferCount: 2))
-        extra = switch compiler.device.makeBuffer(length: MemoryLayout<SIMD4<Float16>>.stride * count, options: .storageModeShared) {
-        case.some(let allocated):
-            allocated
-        case.none:
+        let byteLength = MemoryLayout<SIMD4<Float16>>.stride * Swift.max(1, safeCount)
+        guard let allocated = compiler.device.makeBuffer(length: byteLength, options: .storageModeShared) else {
             throw Bézier.Error.noBufferAllocated
         }
+        extra = allocated
         extra.withUnsafeMutableRawBufferPointer {
-            $0.initializeMemory(as: SIMD4<Float16>.self, repeating: .init(repeating: 1))
-        } as Void
+            _ = $0.initializeMemory(as: SIMD4<Float16>.self, repeating: .init(repeating: 1))
+        }
         table.setAddress(extra.gpuAddress, index: 1)
         residency.addAllocation(extra)
     }
 }
+
 extension Bézier.Kernel {
     @inlinable
-    func render(buffer: MTLBuffer, to descriptor: MTL4RenderPassDescriptor, with mtlCommandBuffer: MTL4CommandBuffer) {
-        switch mtlCommandBuffer.makeRenderCommandEncoder(descriptor: descriptor) {
-        case.some(let encoder):
-            defer {
-                encoder.endEncoding()
-            }
-            encoder.setRenderPipelineState(state)
-            encoder.setArgumentTable(table, stages: .mesh)
-            encoder.drawMeshThreadgroups(threadgroupsPerGrid: .init(width: count, height: 1, depth: 1),
-                                         threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
-                                         threadsPerMeshThreadgroup: .init(width: state.maxTotalThreadsPerMeshThreadgroup, height: 1, depth: 1))
-        case.none:
-            break
+    func render(buffer: any MTLBuffer, to descriptor: MTL4RenderPassDescriptor, with mtlCommandBuffer: any MTL4CommandBuffer) {
+        guard count > 0, let encoder = mtlCommandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return
         }
+        defer { encoder.endEncoding() }
+        encoder.barrier(afterQueueStages: .all, beforeStages: .fragment)
+        encoder.setRenderPipelineState(state)
+        encoder.setArgumentTable(table, stages: .mesh)
+        encoder.drawMeshThreadgroups(
+            threadgroupsPerGrid: .init(width: count, height: 1, depth: 1),
+            threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
+            threadsPerMeshThreadgroup: .init(width: Swift.min(64, state.maxTotalThreadsPerMeshThreadgroup), height: 1, depth: 1)
+        )
     }
 }
+
 extension Bézier.Kernel: RandomAccessCollection {
     @inlinable
     var count: Int { extra.length / MemoryLayout<SIMD4<Float16>>.stride }
+
     @inlinable
     var startIndex: Int { 0 }
+
     @inlinable
     var endIndex: Int { count }
+
     @inlinable
     subscript(position: Int) -> SIMD4<Float16> {
         get {
@@ -262,9 +292,9 @@ extension Bézier.Kernel: RandomAccessCollection {
 
 extension Bézier {
     @usableFromInline
-    struct Preview<RawValue>: RawRepresentable where RawValue: Collection & Sendable, RawValue.Element: Bézier.CurveProtocol {
-        @usableFromInline
-        let rawValue: RawValue
+    struct Preview<RawValue>: RawRepresentable, Sendable where RawValue: Collection & Sendable, RawValue.Element: Bézier.CurveProtocol {
+        @usableFromInline let rawValue: RawValue
+
         @inlinable
         init(rawValue: RawValue) {
             self.rawValue = rawValue
@@ -274,44 +304,64 @@ extension Bézier {
 
 extension Bézier.Preview: Artwork {
     @inlinable
-    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    func callAsFunction(
+        as format: Format,
+        on queue: any MTL4CommandQueue,
+        using compiler: any MTL4Compiler,
+        with events: some Signal<(SIMD2<Double>, GestureEvent)>
+    ) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        guard !rawValue.isEmpty else {
+            return { _, _, _ in }
+        }
         let device = queue.device
         let residency = try device.makeResidencySet(descriptor: .init())
         let buffer = try rawValue.mtlBuffer(for: device)
-        let kernel = try Bézier.Kernel(instance: rawValue.count,
-                                       format: format.output,
-                                       with: device.defaultCompiler(),
-                                       in: residency)
+        let kernel = try Bézier.Kernel(
+            instance: rawValue.count,
+            format: format.output,
+            with: compiler,
+            in: residency
+        )
         kernel.table.setAddress(buffer.gpuAddress, index: 0)
         residency.addAllocation(buffer)
+        residency.commit()
         queue.addResidencySet(residency)
-        return {
+
+        nonisolated(unsafe) let retainedBuffer = buffer
+        nonisolated(unsafe) let retainedResidency = residency
+
+        return { [kernel] _, commandBuffer, target in
+            _ = retainedResidency
             let descriptor = MTL4RenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = $2
+            descriptor.colorAttachments[0].texture = target
             descriptor.colorAttachments[0].storeAction = .store
             descriptor.colorAttachments[0].loadAction = .load
             descriptor.colorAttachments[0].clearColor = .init()
-            kernel.render(buffer: buffer, to: descriptor, with: $1)
+            kernel.render(buffer: retainedBuffer, to: descriptor, with: commandBuffer)
         }
     }
 }
 
 extension Collection where Self: Sendable, Element: Bézier.CurveProtocol {
     @inlinable
-    func mtlBuffer(for device: MTLDevice) throws -> MTLBuffer {
-        switch device.makeBuffer(length: MemoryLayout<float4x2>.stride * count, options: .storageModeShared) {
-        case.some(let allocated) where count == allocated.withUnsafeMutableRawBufferPointer(\.self).initializeMemory(as: float4x2.self, fromContentsOf: map(\.𝐩)).count:
-            allocated
-        case.some, .none:
+    func mtlBuffer(for device: any MTLDevice) throws -> any MTLBuffer {
+        let byteLength = Swift.max(MemoryLayout<float4x2>.stride, MemoryLayout<float4x2>.stride * count)
+        guard let allocated = device.makeBuffer(length: byteLength, options: .storageModeShared) else {
             throw Bézier.Error.noBufferAllocated
         }
+        let packed = map(\.𝐩)
+        packed.withUnsafeBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                allocated.contents().copyMemory(from: base, byteCount: raw.count)
+            }
+        }
+        return allocated
     }
+
     public var artwork: some Artwork {
         Bézier.Preview(rawValue: self)
     }
 }
-
-
 
 public struct Bezier: Sendable, Equatable {
     public var start: SIMD2<Float64>
@@ -382,12 +432,12 @@ extension Bezier {
         boundaries.reserveCapacity(count - 1)
         var lowerBound = 0.0
 
-        for index in 1..<count {
+        for index in 1 ..< count {
             let targetLength = totalLength * Float64(index) / Float64(count)
             var lower = lowerBound
             var upper = 1.0
 
-            for _ in 0..<64 {
+            for _ in 0 ..< 64 {
                 let middle = 0.5 * (lower + upper)
                 let middleLength = arcLength(from: 0, to: middle)
                 if abs(middleLength - targetLength) <= absoluteTolerance {
@@ -448,7 +498,7 @@ extension Bezier {
     }
 
     private func splitByParameter(into count: Int) -> [Bezier] {
-        let boundaries = (1..<count).map { Float64($0) / Float64(count) }
+        let boundaries = (1 ..< count).map { Float64($0) / Float64(count) }
         return split(at: boundaries)
     }
 
@@ -459,10 +509,12 @@ extension Bezier {
             return 0
         }
 
-        let quadrature = Quadrature(integrator: .qag(pointsPerInterval: .sixtyOne, maxIntervals: 16),
-                                    absoluteTolerance: 1.0e-7,
-                                    relativeTolerance: 1.0e-6)
-        let result = quadrature.integrate(over: lower...upper) { t in
+        let quadrature = Quadrature(
+            integrator: .qag(pointsPerInterval: .sixtyOne, maxIntervals: 16),
+            absoluteTolerance: 1.0e-7,
+            relativeTolerance: 1.0e-6
+        )
+        let result = quadrature.integrate(over: lower ... upper) { t in
             simd_length(tangent(at: t))
         }
 
@@ -502,13 +554,18 @@ extension Bezier {
             self.style = style
         }
 
-        public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        public func callAsFunction(
+            as format: Format,
+            on queue: any MTL4CommandQueue,
+            using compiler: any MTL4Compiler,
+            with events: some Signal<(SIMD2<Float64>, GestureEvent)>
+        ) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
             guard !beziers.isEmpty else {
                 return { _, _, _ in }
             }
 
             let device = queue.device
-            let compiler = try device.makeCompiler(descriptor: .init())
+            let slotCount = max(1, format.slot)
             let library = try device.makeDefaultLibrary(bundle: .module)
 
             let pipelineDescriptor = MTL4MeshRenderPipelineDescriptor()
@@ -528,25 +585,37 @@ extension Bezier {
                 pipelineDescriptor.fragmentFunctionDescriptor = fragment
             }
             let pipeline = try compiler.makeRenderPipelineState(descriptor: pipelineDescriptor)
-            let objectThreadExecutionWidth = max(pipeline.objectThreadExecutionWidth, 1)
             let meshThreadExecutionWidth = max(pipeline.meshThreadExecutionWidth, 1)
 
             let bezierCount = beziers.count
-            let dispatchedBezierCount = ((bezierCount + objectThreadExecutionWidth - 1) / objectThreadExecutionWidth) * objectThreadExecutionWidth
-            let bezierBuffer = device.makeBuffer(length: MemoryLayout<Uniforms>.stride * bezierCount, options: .storageModeShared).unsafelyUnwrapped
-            let sceneBuffer = device.makeBuffer(length: MemoryLayout<SceneUniforms>.stride, options: .storageModeShared).unsafelyUnwrapped
-            let tableDescriptor = MTL4ArgumentTableDescriptor()
-            tableDescriptor.maxBufferBindCount = 2
-            let table = try device.makeArgumentTable(descriptor: tableDescriptor)
-            table.setAddress(bezierBuffer.gpuAddress, index: 0)
-            table.setAddress(sceneBuffer.gpuAddress, index: 1)
+            let sceneStride = 256
+            guard let bezierBuffer = device.makeBuffer(
+                length: MemoryLayout<Uniforms>.stride * bezierCount,
+                options: .storageModeShared
+            ),
+            let sceneBuffer = device.makeBuffer(
+                length: sceneStride * slotCount,
+                options: .storageModeShared
+            ) else {
+                throw Bézier.Error.noBufferAllocated
+            }
 
             let uniforms = beziers.map(Uniforms.init(bezier:))
             uniforms.withUnsafeBytes { bytes in
-                guard let baseAddress = bytes.baseAddress else {
-                    return
+                if let baseAddress = bytes.baseAddress {
+                    bezierBuffer.contents().copyMemory(from: baseAddress, byteCount: bytes.count)
                 }
-                bezierBuffer.contents().copyMemory(from: baseAddress, byteCount: bytes.count)
+            }
+
+            var builtTables: [any MTL4ArgumentTable] = []
+            builtTables.reserveCapacity(slotCount)
+            for slot in 0..<slotCount {
+                let tableDescriptor = MTL4ArgumentTableDescriptor()
+                tableDescriptor.maxBufferBindCount = 2
+                let table = try device.makeArgumentTable(descriptor: tableDescriptor)
+                table.setAddress(bezierBuffer.gpuAddress, index: 0)
+                table.setAddress(sceneBuffer.gpuAddress + UInt64(slot * sceneStride), index: 1)
+                builtTables.append(table)
             }
 
             let residency = try device.makeResidencySet(descriptor: .init())
@@ -555,11 +624,25 @@ extension Bezier {
             queue.addResidencySet(residency)
 
             let style = self.style
-            return { [style] _, commandBuffer, target in
-                let scene = SceneUniforms(style: style,
-                                          viewportSize: .init(Float32(target.width), Float32(target.height)),
-                                          bezierCount: UInt32(bezierCount))
-                sceneBuffer.contents().storeBytes(of: scene, as: SceneUniforms.self)
+            let pso = pipeline
+            nonisolated(unsafe) let retainedBezierBuffer = bezierBuffer
+            nonisolated(unsafe) let retainedSceneBuffer = sceneBuffer
+            nonisolated(unsafe) let retainedResidency = residency
+            nonisolated(unsafe) let tables = builtTables
+
+            return { [style] cursor, commandBuffer, target in
+                _ = (retainedBezierBuffer, retainedResidency)
+                let slot = ((cursor.slot % slotCount) + slotCount) % slotCount
+                let scene = SceneUniforms(
+                    style: style,
+                    viewportSize: .init(Float32(target.width), Float32(target.height)),
+                    bezierCount: UInt32(bezierCount)
+                )
+                retainedSceneBuffer.contents().storeBytes(
+                    of: scene,
+                    toByteOffset: slot * sceneStride,
+                    as: SceneUniforms.self
+                )
 
                 let descriptor = MTL4RenderPassDescriptor()
                 descriptor.colorAttachments[0].texture = target
@@ -569,11 +652,14 @@ extension Bezier {
                 guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
                     return
                 }
-                encoder.setRenderPipelineState(pipeline)
-                encoder.setArgumentTable(table, stages: [.mesh, .fragment])
-                encoder.drawMeshThreadgroups(threadgroupsPerGrid: .init(width: dispatchedBezierCount, height: 1, depth: 1),
-                                             threadsPerObjectThreadgroup: .init(width: objectThreadExecutionWidth, height: 1, depth: 1),
-                                             threadsPerMeshThreadgroup: .init(width: meshThreadExecutionWidth, height: 1, depth: 1))
+                encoder.barrier(afterQueueStages: .all, beforeStages: .fragment)
+                encoder.setRenderPipelineState(pso)
+                encoder.setArgumentTable(tables[slot], stages: [.mesh, .fragment])
+                encoder.drawMeshThreadgroups(
+                    threadgroupsPerGrid: .init(width: bezierCount, height: 1, depth: 1),
+                    threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
+                    threadsPerMeshThreadgroup: .init(width: meshThreadExecutionWidth, height: 1, depth: 1)
+                )
                 encoder.endEncoding()
             }
         }
@@ -621,10 +707,12 @@ extension Bezier {
 }
 
 extension Bezier {
-    public static let preview = Bezier(start: .init(0.12, 0.18),
-                                       control0: .init(0.22, 0.92),
-                                       control1: .init(0.78, 0.08),
-                                       end: .init(0.88, 0.82))
+    public static let preview = Bezier(
+        start: .init(0.12, 0.18),
+        control0: .init(0.22, 0.92),
+        control1: .init(0.78, 0.08),
+        end: .init(0.88, 0.82)
+    )
 
     public static let previewStyle = Style(strokeColor: .init(0.95, 0.96, 1, 1), strokeWidth: 3)
 }

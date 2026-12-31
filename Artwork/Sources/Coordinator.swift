@@ -28,7 +28,8 @@ final class Coordinator<Link: DisplayLink>: @unchecked Sendable {
     init(
         artwork: Artwork,
         linkType: Link.Type = Link.self,
-        screen `default`: Optional<CAMetalLayer> = .none
+        screen `default`: Optional<CAMetalLayer> = .none,
+        compiler providedCompiler: (any MTL4Compiler)? = nil
     ) throws {
         let targetScreen: CAMetalLayer = switch `default` {
         case .some(let layer) where !layer.framebufferOnly:
@@ -55,16 +56,36 @@ final class Coordinator<Link: DisplayLink>: @unchecked Sendable {
             ? (1.0 / CFTimeInterval(preferredFPS!))
             : (1.0 / 60.0)
         let relay = Relay<(SIMD2<Float64>, GestureEvent)>()
-        let renderKernel = try artwork(
-            as: .init(
-                interval: interval,
-                slot: slotCount,
-                signal: inFlightGate.event,
-                output: targetScreen.pixelFormat
-            ),
-            on: sharedQueue,
-            with: relay
-        )
+        let renderKernel: @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void
+        if let providedCompiler {
+            renderKernel = try artwork(
+                as: .init(
+                    interval: interval,
+                    slot: slotCount,
+                    signal: inFlightGate.event,
+                    output: targetScreen.pixelFormat
+                ),
+                on: sharedQueue,
+                using: providedCompiler,
+                with: relay
+            )
+        } else {
+            let compilerDesc = MTL4CompilerDescriptor()
+            compilerDesc.label = "MUGE.Artwork.Coordinator"
+            renderKernel = try Metal4Context.withCompiler(for: device, descriptor: compilerDesc) { compiler in
+                try artwork(
+                    as: .init(
+                        interval: interval,
+                        slot: slotCount,
+                        signal: inFlightGate.event,
+                        output: targetScreen.pixelFormat
+                    ),
+                    on: sharedQueue,
+                    using: compiler,
+                    with: relay
+                )
+            }
+        }
 
         let encodeLock = Mutex<Void>(())
         nonisolated(unsafe) let commandBuffer = cmdBuffer
@@ -74,13 +95,13 @@ final class Coordinator<Link: DisplayLink>: @unchecked Sendable {
             preferredFrameRateRange: .default,
             schedule: .main
         ) { frame in
-            guard let ticket = inFlightGate.acquire(until: frame.deadline) else { return }
-            let handle = Int((ticket - 1) % UInt64(slotCount))
-            let presentationSeconds = frame.presentation.isNumeric ? frame.presentation.seconds : 0
-            let cursor = Cursor(timestamp: presentationSeconds, slot: handle)
             let drawable = frame.drawable
+            let committed = encodeLock.withLock { _ -> Bool in
+                guard let ticket = inFlightGate.acquire(until: frame.deadline) else { return false }
+                let handle = Int((ticket - 1) % UInt64(slotCount))
+                let presentationSeconds = frame.presentation.isNumeric ? frame.presentation.seconds : 0
+                let cursor = Cursor(timestamp: presentationSeconds, slot: handle)
 
-            encodeLock.withLock { _ in
                 let allocator = allocators[handle]
                 allocator.reset()
                 commandBuffer.beginCommandBuffer(allocator: allocator)
@@ -94,8 +115,11 @@ final class Coordinator<Link: DisplayLink>: @unchecked Sendable {
                     inFlightGate.signal(q, ticket: ticket)
                     q.signalDrawable(drawable)
                 }
+                return true
             }
-            drawable.present()
+            if committed {
+                drawable.present()
+            }
         }
         link.isPaused = true
 

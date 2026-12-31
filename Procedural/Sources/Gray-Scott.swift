@@ -4,14 +4,14 @@
 //
 //  Created by Kota on 12/11/25.
 //
-@preconcurrency import Metal
 @preconcurrency import Artwork
-public struct GrayScott {
+@preconcurrency import Metal
+
+public struct GrayScott: Sendable {
     @usableFromInline let size: SIMD2<Int>
+
+    @inlinable
+    public init(size: SIMD2<Int>) {
+        self.size = size
+    }
 }
-//extension GrayScott: MTLArtwork {
-//    public func callAsFunction(in residency: any MTLResidencySet, signal: some Publisher<(SIMD2<Double>, any Gesture), Never>) throws -> (MTLTextureDescriptor, @Sendable (CFTimeInterval, any MTL4CommandBuffer) -> any MTLTexture) {
-//        
-//        fatalError()
-//    }
-//}

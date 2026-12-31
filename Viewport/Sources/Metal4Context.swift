@@ -63,8 +63,15 @@ public final class Metal4Context: @unchecked Sendable {
     public let gate: InFlightGate
     public let label: String?
 
+    private struct RetiredEntry: @unchecked Sendable {
+        let retireAfterTicket: UInt64
+        let allocation: any MTLAllocation
+    }
+
     private struct RetiredBox: @unchecked Sendable {
-        var slots: [[any MTLAllocation]]
+        var activeEncodingTicket: UInt64? = nil
+        var lastSubmittedTicket: UInt64 = 0
+        var pending: [RetiredEntry] = []
     }
 
     private let sharedQueue: SharedQueue
@@ -111,7 +118,7 @@ public final class Metal4Context: @unchecked Sendable {
         self.label = label
         self.allocators = allocs
         self.commandBuffer = cmdBuf
-        self.residencyLock = Mutex(RetiredBox(slots: Array(repeating: [], count: count)))
+        self.residencyLock = Mutex(RetiredBox())
     }
 
     @inlinable
@@ -143,36 +150,65 @@ public final class Metal4Context: @unchecked Sendable {
         }
     }
 
-    /// Adds `new` to `residencySet` immediately and defers removing `old` until `slot` next cycles
-    /// (guaranteeing all prior in-flight GPU frames referencing `old` have completed).
+    /// Adds `new` to `residencySet` immediately and defers removing `old` until all GPU command buffers
+    /// up through the active or latest submitted ticket have signaled completion on `MTLSharedEvent`.
     /// Safe to call both inside and outside `present` / `renderOffscreen` `encode` closures.
     public func swapResident(
         old: (any MTLAllocation)?,
         new: (any MTLAllocation)?,
-        retiringSlot slot: Int
+        retiringSlot slot: Int = 0
     ) {
-        let idx = ((slot % slotCount) + slotCount) % slotCount
+        _ = slot
         nonisolated(unsafe) let newItem = new
         nonisolated(unsafe) let oldItem = old
         residencyLock.withLock { box in
+            var needsCommit = false
             if let newItem {
                 residencySet.addAllocation(newItem)
-                residencySet.commit()
+                needsCommit = true
             }
             if let oldItem, (newItem == nil || (oldItem as AnyObject) !== (newItem as AnyObject)) {
-                box.slots[idx].append(oldItem)
+                let retireTicket = box.activeEncodingTicket ?? box.lastSubmittedTicket
+                let signaled = gate.event.signaledValue
+                if box.activeEncodingTicket == nil && signaled >= retireTicket {
+                    residencySet.removeAllocation(oldItem)
+                    needsCommit = true
+                } else {
+                    box.pending.append(RetiredEntry(retireAfterTicket: retireTicket, allocation: oldItem))
+                }
+            }
+            if needsCommit {
+                residencySet.commit()
             }
         }
     }
 
-    private func drainRetiredAllocations(forSlot slot: Int) {
+    private func beginEncodingTicket(_ ticket: UInt64) {
+        let signaled = gate.event.signaledValue
         residencyLock.withLock { box in
-            guard !box.slots[slot].isEmpty else { return }
-            for item in box.slots[slot] {
-                residencySet.removeAllocation(item)
+            box.activeEncodingTicket = ticket
+            guard !box.pending.isEmpty else { return }
+            var removedAny = false
+            box.pending.removeAll { entry in
+                if signaled >= entry.retireAfterTicket {
+                    residencySet.removeAllocation(entry.allocation)
+                    removedAny = true
+                    return true
+                }
+                return false
             }
-            box.slots[slot].removeAll(keepingCapacity: true)
-            residencySet.commit()
+            if removedAny {
+                residencySet.commit()
+            }
+        }
+    }
+
+    private func finishEncodingTicket(_ ticket: UInt64) {
+        residencyLock.withLock { box in
+            box.activeEncodingTicket = nil
+            if ticket > box.lastSubmittedTicket {
+                box.lastSubmittedTicket = ticket
+            }
         }
     }
 
@@ -183,6 +219,27 @@ public final class Metal4Context: @unchecked Sendable {
         let desc = MTL4CompilerDescriptor()
         desc.label = label
         return try? device.makeCompiler(descriptor: desc)
+    }
+
+    /// Runs `body` with a single transient `MTL4Compiler` for `device` so all shaders/PSOs
+    /// created across an initialization pass share one compiler and release it on scope exit.
+    public static func withCompiler<R>(
+        for device: any MTLDevice,
+        descriptor: MTL4CompilerDescriptor = .init(),
+        _ body: (any MTL4Compiler) throws -> R
+    ) throws -> R {
+        let compiler = try device.makeCompiler(descriptor: descriptor)
+        return try body(compiler)
+    }
+
+    /// Runs `body` with a single transient `MTL4Compiler` scoped to this context's device.
+    public func withCompiler<R>(
+        label: String? = nil,
+        _ body: (any MTL4Compiler) throws -> R
+    ) throws -> R {
+        let desc = MTL4CompilerDescriptor()
+        desc.label = label ?? self.label
+        return try Self.withCompiler(for: device, descriptor: desc, body)
     }
 
     public func makeLibrary(
@@ -208,6 +265,20 @@ public final class Metal4Context: @unchecked Sendable {
         return try? device.makeArgumentTable(descriptor: desc)
     }
 
+    public func makeComputePipeline(
+        library: any MTLLibrary,
+        function: String,
+        compiler: (any MTL4Compiler)? = nil
+    ) -> (any MTLComputePipelineState)? {
+        guard let comp = compiler ?? makeCompiler() else { return nil }
+        let fn = MTL4LibraryFunctionDescriptor()
+        fn.library = library
+        fn.name = function
+        let desc = MTL4ComputePipelineDescriptor()
+        desc.computeFunctionDescriptor = fn
+        return try? comp.makeComputePipelineState(descriptor: desc)
+    }
+
     public func makeRenderPipeline(
         library: any MTLLibrary,
         vertex: String,
@@ -215,7 +286,8 @@ public final class Metal4Context: @unchecked Sendable {
         pixelFormat: MTLPixelFormat = .bgra8Unorm,
         sampleCount: Int = 1,
         alphaBlend: Bool = false,
-        compiler: (any MTL4Compiler)? = nil
+        compiler: (any MTL4Compiler)? = nil,
+        vertexDescriptor: MTLVertexDescriptor? = nil
     ) -> (any MTLRenderPipelineState)? {
         guard let comp = compiler ?? makeCompiler() else { return nil }
         let vf = MTL4LibraryFunctionDescriptor()
@@ -229,7 +301,8 @@ public final class Metal4Context: @unchecked Sendable {
         let desc = MTL4RenderPipelineDescriptor()
         desc.vertexFunctionDescriptor = vf
         desc.fragmentFunctionDescriptor = ff
-        desc.rasterSampleCount = sampleCount
+        desc.vertexDescriptor = vertexDescriptor
+        desc.rasterSampleCount = max(1, sampleCount)
 
         guard let att = desc.colorAttachments[0] else { return nil }
         att.pixelFormat = pixelFormat
@@ -255,12 +328,13 @@ public final class Metal4Context: @unchecked Sendable {
         _ frame: DisplayFrame,
         encode: (Int, any MTL4CommandBuffer) -> Bool
     ) {
-        guard let ticket = gate.acquire(until: frame.deadline) else { return }
-        let slot = Int((ticket - 1) % UInt64(slotCount))
         let drawable = frame.drawable
-
         let committed = encodeLock.withLock { _ -> Bool in
-            drainRetiredAllocations(forSlot: slot)
+            guard let ticket = gate.acquire(until: frame.deadline) else { return false }
+            let slot = Int((ticket - 1) % UInt64(slotCount))
+            beginEncodingTicket(ticket)
+            defer { finishEncodingTicket(ticket) }
+
             let allocator = allocators[slot]
             allocator.reset()
             commandBuffer.beginCommandBuffer(allocator: allocator)
@@ -269,44 +343,53 @@ public final class Metal4Context: @unchecked Sendable {
 
             let ok = encode(slot, commandBuffer)
             commandBuffer.endCommandBuffer()
-            guard ok else { return false }
 
             let q = sharedQueue.queue
-            sharedQueue.submitLock.withLock { _ in
-                q.waitForDrawable(drawable)
-                q.commit([commandBuffer])
-                gate.signal(q, ticket: ticket)
-                q.signalDrawable(drawable)
+            if ok {
+                sharedQueue.submitLock.withLock { _ in
+                    q.waitForDrawable(drawable)
+                    q.commit([commandBuffer])
+                    gate.signal(q, ticket: ticket)
+                    q.signalDrawable(drawable)
+                }
+                return true
+            } else {
+                sharedQueue.submitLock.withLock { _ in
+                    gate.signal(q, ticket: ticket)
+                }
+                return false
             }
-            return true
         }
 
         if committed {
             drawable.present()
-        } else {
-            gate.cancel(ticket)
         }
     }
 
-    /// Synchronously renders an offscreen `bgra8Unorm` shared texture on `MTL4CommandQueue` for headless tests & snapshots.
+    /// Synchronously renders an offscreen shared texture on `MTL4CommandQueue` for headless tests & snapshots.
     public func renderOffscreen(
         width: Int,
         height: Int,
+        pixelFormat: MTLPixelFormat = .bgra8Unorm,
+        timeoutMS: UInt64 = 5_000,
         encode: (Int, any MTL4CommandBuffer, any MTLTexture) -> Bool
     ) -> (any MTLTexture)? {
-        guard let texture = MetalOffscreen.makeTexture(device: device, width: width, height: height),
+        guard let texture = MetalOffscreen.makeTexture(device: device, width: width, height: height, pixelFormat: pixelFormat),
               let tempResidency = try? device.makeResidencySet(descriptor: MTLResidencySetDescriptor()) else {
             return nil
         }
         tempResidency.addAllocation(texture)
         tempResidency.commit()
 
-        let deadline = CMClock.hostTimeClock.time + CMTime(value: 5, timescale: 1)
-        guard let ticket = gate.acquire(until: deadline) else { return nil }
-        let slot = Int((ticket - 1) % UInt64(slotCount))
+        let timeoutSeconds = Double(max(1, timeoutMS)) / 1_000.0
+        let deadline = CMClock.hostTimeClock.time + CMTime(seconds: timeoutSeconds, preferredTimescale: 1_000_000)
 
-        let committed = encodeLock.withLock { _ -> Bool in
-            drainRetiredAllocations(forSlot: slot)
+        let submittedTicket = encodeLock.withLock { _ -> UInt64? in
+            guard let ticket = gate.acquire(until: deadline) else { return nil }
+            let slot = Int((ticket - 1) % UInt64(slotCount))
+            beginEncodingTicket(ticket)
+            defer { finishEncodingTicket(ticket) }
+
             let allocator = allocators[slot]
             allocator.reset()
             commandBuffer.beginCommandBuffer(allocator: allocator)
@@ -315,21 +398,24 @@ public final class Metal4Context: @unchecked Sendable {
 
             let ok = encode(slot, commandBuffer, texture)
             commandBuffer.endCommandBuffer()
-            guard ok else { return false }
 
             let q = sharedQueue.queue
-            sharedQueue.submitLock.withLock { _ in
-                q.commit([commandBuffer])
-                gate.signal(q, ticket: ticket)
+            if ok {
+                sharedQueue.submitLock.withLock { _ in
+                    q.commit([commandBuffer])
+                    gate.signal(q, ticket: ticket)
+                }
+                return ticket
+            } else {
+                sharedQueue.submitLock.withLock { _ in
+                    gate.signal(q, ticket: ticket)
+                }
+                return nil
             }
-            return true
         }
 
-        guard committed else {
-            gate.cancel(ticket)
-            return nil
-        }
-        guard gate.event.wait(untilSignaledValue: ticket, timeoutMS: 5_000) else {
+        guard let ticket = submittedTicket,
+              gate.event.wait(untilSignaledValue: ticket, timeoutMS: max(1, timeoutMS)) else {
             return nil
         }
         return texture

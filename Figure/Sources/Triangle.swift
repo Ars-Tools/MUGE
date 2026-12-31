@@ -5,6 +5,7 @@
 //  Created by Kota on 7/29/26.
 //
 @preconcurrency import Artwork
+import Viewport
 import simd
 
 public struct Triangle: Shape, Equatable {
@@ -42,29 +43,35 @@ extension Triangle {
     public func callAsFunction(for descriptor: MTL4RenderPipelineDescriptor, with compiler: MTL4Compiler) throws -> @Sendable (MTL4RenderCommandEncoder) -> Void {
         let device = compiler.device
         let library = try device.defaultLibrary(package: .module)
-        let descriptor = descriptor.copy() as! MTL4RenderPipelineDescriptor
+        let copy = descriptor.copy() as! MTL4RenderPipelineDescriptor
         let vertex = MTL4LibraryFunctionDescriptor()
         vertex.library = library
         vertex.name = "triangle_vs"
-        descriptor.vertexFunctionDescriptor = vertex
+        copy.vertexFunctionDescriptor = vertex
 
-        let pipeline = try compiler.makeRenderPipelineState(descriptor: descriptor)
-        guard let allocated = device.makeBuffer(length: MemoryLayout<SIMD2<Float32>>.stride * 3, options: .storageModeShared) else {
+        let pipeline = try compiler.makeRenderPipelineState(descriptor: copy)
+        guard let buffer = device.makeBuffer(length: MemoryLayout<SIMD2<Float32>>.stride * 3, options: .storageModeShared) else {
             throw Error.noBufferAllocated
         }
-        let buffer = unsafeBitCast(allocated, to: (MTLBuffer & Sendable).self)
         [a, b, c].withUnsafeBytes { vertices in
             if let baseAddress = vertices.baseAddress {
                 buffer.contents().copyMemory(from: baseAddress, byteCount: vertices.count)
             }
         }
-        let arguments = try unsafeBitCast(device.makeArgumentTable(descriptor: .init(maxBufferCount: 1)), to: (MTL4ArgumentTable & Sendable).self)
+        let lease = try QueueResidencyLease(
+            device: device,
+            queue: Metal4Context.commandQueue(for: device),
+            allocations: [buffer]
+        )
+        let arguments = try device.makeArgumentTable(descriptor: .init(maxBufferCount: 1))
         arguments.setAddress(buffer.gpuAddress, index: 0)
+        let pso = pipeline
+        nonisolated(unsafe) let table = arguments
 
-        return { [pipeline, arguments, buffer] encoder in
-            _ = buffer
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setArgumentTable(arguments, stages: .vertex)
+        return { [lease] encoder in
+            _ = lease
+            encoder.setRenderPipelineState(pso)
+            encoder.setArgumentTable(table, stages: .vertex)
             encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
         }
     }

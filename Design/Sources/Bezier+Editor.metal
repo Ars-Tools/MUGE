@@ -1,5 +1,5 @@
 //
-//  Bézier+Editor.metal
+//  Bezier+Editor.metal
 //  MUGE
 //
 //  Created by Kota on 5/28/26.
@@ -57,7 +57,7 @@ BezierEditorSample bezierEditorSample(constant BezierEditorCurve &curve, float t
 
     BezierEditorSample out;
     out.point = fma(tt, r1 - r0, r0);
-    out.tangent = 3.0 * (r1 - r0);
+    out.tangent = 3.0f * (r1 - r0);
     return out;
 }
 
@@ -75,29 +75,29 @@ float2 bezierEditorHandlePoint(constant BezierEditorCurve &curve, uint handleID)
 }
 
 float4 bezierEditorClipPosition(float2 pixelPosition, float2 viewportSize) {
-    float2 const uv = pixelPosition / max(viewportSize, float2(1.0));
-    return float4(fma(float2(2.0), uv, float2(-1.0)), 0.0, 1.0);
+    float2 const uv = pixelPosition / max(viewportSize, float2(1.0f));
+    return float4(fma(float2(2.0f), uv, float2(-1.0f)), 0.0f, 1.0f);
 }
 
 float4 bezierEditorCurveColor(constant BezierEditorCurve &curve, constant BezierEditorScene &scene, uint curveID) {
     float4 color = curve.strokeColor;
     if (curveID == scene.selection.x) {
-        color = mix(color, float4(0.2, 0.9, 1.0, 1.0), 0.35);
+        color = mix(color, float4(0.2f, 0.9f, 1.0f, 1.0f), 0.35f);
     }
     return color;
 }
 
 BezierEditorStage bezierEditorCurveVertex(constant BezierEditorCurve &curve, constant BezierEditorScene &scene, uint curveID, uint vertexID) {
-    float2 const viewportSize = max(scene.metrics.xy, float2(1.0));
-    float const strokeWidth = max(curve.metrics.x, 0.0);
+    float2 const viewportSize = max(scene.metrics.xy, float2(1.0f));
+    float const strokeWidth = max(curve.metrics.x, 0.0f);
     uint const sampleID = vertexID / 2;
     float const t = float(sampleID) / float(bezierEditorSegmentCount);
     BezierEditorSample const sample = bezierEditorSample(curve, t);
     float2 const center = sample.point * viewportSize;
     float2 const tangent = sample.tangent * viewportSize;
     float const tangentLength = length(tangent);
-    float2 const normal = tangentLength > 0.0 ? float2(-tangent.y, tangent.x) / tangentLength : float2(0.0, 1.0);
-    float const side = (vertexID & 1) == 0 ? -0.5 : 0.5;
+    float2 const normal = tangentLength > 0.0f ? float2(-tangent.y, tangent.x) / tangentLength : float2(0.0f, 1.0f);
+    float const side = (vertexID & 1) == 0 ? -0.5f : 0.5f;
 
     BezierEditorStage out;
     out.position = bezierEditorClipPosition(center + normal * strokeWidth * side, viewportSize);
@@ -159,12 +159,12 @@ void bezierEditorCurveMesh(mesh<BezierEditorStage, void, bezierEditorCurveVertex
 }
 
 BezierEditorStage bezierEditorControlVertex(constant BezierEditorCurve &curve, constant BezierEditorScene &scene, uint curveID, uint vertexID) {
-    float2 const viewportSize = max(scene.metrics.xy, float2(1.0));
+    float2 const viewportSize = max(scene.metrics.xy, float2(1.0f));
     uint const handleID = vertexID;
 
     BezierEditorStage out;
     out.position = bezierEditorClipPosition(bezierEditorHandlePoint(curve, handleID) * viewportSize, viewportSize);
-    out.color = curveID == scene.selection.x ? float4(0.2, 0.75, 1.0, 1.0) : float4(0.36, 0.38, 0.44, 1.0);
+    out.color = curveID == scene.selection.x ? float4(0.2f, 0.75f, 1.0f, 1.0f) : float4(0.36f, 0.38f, 0.44f, 1.0f);
     return out;
 }
 
@@ -214,19 +214,19 @@ uint bezierEditorHandleIndex(uint indexID) {
 }
 
 BezierEditorStage bezierEditorHandleVertex(constant BezierEditorCurve &curve, constant BezierEditorScene &scene, uint curveID, uint vertexID) {
-    float2 const viewportSize = max(scene.metrics.xy, float2(1.0));
+    float2 const viewportSize = max(scene.metrics.xy, float2(1.0f));
     uint const handleID = vertexID / 4;
     uint const cornerID = vertexID % 4;
     bool const selected = curveID == scene.selection.x && handleID == scene.selection.y;
     bool const control = handleID == 1 || handleID == 2;
-    float const radius = scene.metrics.z + (selected ? 2.0 : 0.0);
-    float2 const corner = float2((cornerID & 1) == 0 ? -1.0 : 1.0,
-                                (cornerID & 2) == 0 ? -1.0 : 1.0);
+    float const radius = scene.metrics.z + (selected ? 2.0f : 0.0f);
+    float2 const corner = float2((cornerID & 1) == 0 ? -1.0f : 1.0f,
+                                 (cornerID & 2) == 0 ? -1.0f : 1.0f);
     float2 const center = bezierEditorHandlePoint(curve, handleID) * viewportSize;
 
     BezierEditorStage out;
     out.position = bezierEditorClipPosition(center + corner * radius, viewportSize);
-    out.color = selected ? float4(1.0, 1.0, 1.0, 1.0) : (control ? float4(1.0, 0.72, 0.24, 1.0) : float4(0.25, 0.9, 1.0, 1.0));
+    out.color = selected ? float4(1.0f, 1.0f, 1.0f, 1.0f) : (control ? float4(1.0f, 0.72f, 0.24f, 1.0f) : float4(0.25f, 0.9f, 1.0f, 1.0f));
     return out;
 }
 

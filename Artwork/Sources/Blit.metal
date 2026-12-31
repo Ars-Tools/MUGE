@@ -7,6 +7,7 @@
 #include<metal_stdlib>
 using namespace metal;
 constant sampler reshape(filter::linear, address::clamp_to_zero);
+constant sampler reshapeNearest(filter::nearest, address::clamp_to_zero);
 constant float2 const scale [[ function_constant(0) ]];
 struct stage {
     float4 position [[position]];
@@ -14,14 +15,27 @@ struct stage {
 };
 
 [[vertex]]
-stage billboard(uint const vid [[vertex_id]],
-                texture2d<float, access::sample>const tex) {
-    float const w = tex.get_width();
-    float const h = tex.get_height();
+stage billboard0(uint const vid [[vertex_id]]) {
     uint2 const uv {vid % 2, vid / 2};
     return {
-        .position=float4(min(1.0, float2(w / h, h / w)) * scale * fma(float2(uv), 2, -1), 0, 1),
-        .uv=float2(uv)
+        .position = float4(scale * fma(float2(uv), 2.0f, -1.0f), 0.0f, 1.0f),
+        .uv = float2(uv)
+    };
+}
+
+[[vertex]]
+stage billboard(uint const vid [[vertex_id]],
+                texture2d<float, access::sample> const tex [[texture(0)]],
+                constant float2 const &targetSize [[buffer(0)]]) {
+    float const sw = max(float(tex.get_width()), 1.0f);
+    float const sh = max(float(tex.get_height()), 1.0f);
+    float const dw = max(targetSize.x, 1.0f);
+    float const dh = max(targetSize.y, 1.0f);
+    float2 const fit = min(float2(1.0f), float2((sw * dh) / (sh * dw), (sh * dw) / (sw * dh)));
+    uint2 const uv {vid % 2, vid / 2};
+    return {
+        .position = float4(fit * scale * fma(float2(uv), 2.0f, -1.0f), 0.0f, 1.0f),
+        .uv = float2(uv)
     };
 }
 
@@ -32,6 +46,11 @@ stage billboard(uint const vid [[vertex_id]],
 [[stitchable]]
 float3 const RGB2RGB(float2 const uv, texture2d<float, access::sample>const rgb) {
     return rgb.sample(reshape, uv).xyz;
+}
+
+[[stitchable]]
+float3 const R32F2RGB(float2 const uv, texture2d<float, access::sample>const r) {
+    return r.sample(reshapeNearest, uv).xxx;
 }
 
 [[stitchable]]

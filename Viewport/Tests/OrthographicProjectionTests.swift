@@ -77,3 +77,28 @@ import simd
         }
     }
 }
+
+@Test func orthographicHeightDragScalesWithOrthoHeight() throws {
+    let target = SIMD3<Float>(0.0, 0.0, 1.0)
+    let size = CGSize(width: 800, height: 400)
+    let sample = SIMD3<Double>(0.4, -0.3, 1.2)
+    let dragPixels: CGFloat = 40.0
+
+    for orthoHeight: Float in [2.6, 10.0] {
+        let cam = OrbitCamera.orthographic(
+            target: target,
+            azimuth: 0.4,
+            elevation: 0.5,
+            distance: 12.0,
+            orthoHeight: orthoHeight,
+            aspect: Float(size.width / size.height),
+            near: 0.08,
+            far: 40.0
+        )
+        let vp = ViewportProjection(size: size, matrix: cam.projection)
+        let p0 = try #require(vp.point(sample))
+        let z1 = vp.height(from: sample, translation: dragPixels)
+        let p1 = try #require(vp.point(SIMD3<Double>(sample.x, sample.y, z1)))
+        #expect(abs((p1.y - p0.y) - dragPixels) < 1e-2)
+    }
+}

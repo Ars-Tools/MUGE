@@ -32,17 +32,40 @@ public enum GestureEvent: Sendable, Equatable {
 public struct Format: Sendable {
     public let interval: CFTimeInterval
     public let slot: Int
-    public let signal: MTLSharedEvent
+    public let signal: any MTLSharedEvent
     public let output: MTLPixelFormat
+
+    @inlinable
+    public init(interval: CFTimeInterval, slot: Int, signal: any MTLSharedEvent, output: MTLPixelFormat) {
+        self.interval = interval
+        self.slot = slot
+        self.signal = signal
+        self.output = output
+    }
 }
 @frozen
 public struct Cursor: Sendable {
     public let timestamp: CFTimeInterval
     public let slot: Int
+
+    @inlinable
+    public init(timestamp: CFTimeInterval, slot: Int) {
+        self.timestamp = timestamp
+        self.slot = slot
+    }
 }
 public protocol Artwork: Sendable {
     @inlinable
-    func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void
+    func callAsFunction(as format: Format, on queue: MTL4CommandQueue, using compiler: MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void
+}
+extension Artwork {
+    /// Convenience entry point that creates a single transient `MTL4Compiler`, reuses it across
+    /// the entire `Artwork` initialization tree, and releases it before returning the render kernel.
+    @inlinable
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+        let compiler = try queue.device.makeCompiler(descriptor: .init())
+        return try callAsFunction(as: format, on: queue, using: compiler, with: events)
+    }
 }
 public enum MTL {}
 extension MTL {
@@ -54,36 +77,54 @@ extension MTL {
 extension MTL {
     public protocol Texture: Artwork {
         @inlinable
-        func callAsFunction(on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, MTL4CommandBuffer) -> MTLTexture)
+        func callAsFunction(on queue: MTL4CommandQueue, using compiler: MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLTextureDescriptor, @Sendable (Cursor, MTL4CommandBuffer) -> MTLTexture)
     }
 }
 extension MTL.Texture {
-    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
-        switch try callAsFunction(on: queue, with: events) {
-        case
-            (let descriptor, let generator) where [format.output, descriptor.pixelFormat].allSatisfy([MTLPixelFormat.bgra8Unorm, MTLPixelFormat.bgra8Unorm_srgb].contains),
-            (let descriptor, let generator) where [format.output, descriptor.pixelFormat].allSatisfy([MTLPixelFormat.rgba8Unorm, MTLPixelFormat.rgba8Unorm_srgb].contains):
-            let w = Float64(descriptor.width)
-            let h = Float64(descriptor.height)
-            let blit = try Blit.Uni(with: queue.device.defaultCompiler(),
-                                    to: format.output, scale: min(.one, .init(.init(h / w), .init(w / h))),
-                                    name: "RGB2RGB")
-            return {
-                blit.render(to: $2, with: $1, primary: generator($0, $1))
-            }
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, using compiler: any MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        let validOutputs: Set<MTLPixelFormat> = [
+            .bgra8Unorm, .bgra8Unorm_srgb,
+            .rgba8Unorm, .rgba8Unorm_srgb,
+            .rgba16Float,
+        ]
+        guard validOutputs.contains(format.output) else {
+            throw MTL.Error.Format
+        }
+        let (descriptor, generator) = try callAsFunction(on: queue, using: compiler, with: events)
+        let shaderName: String
+        switch descriptor.pixelFormat {
+        case .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb, .rgba16Float, .r8Unorm, .r16Float:
+            shaderName = "RGB2RGB"
+        case .r32Float:
+            shaderName = "R32F2RGB"
         default:
             throw MTL.Error.Format
+        }
+        let blit = try Blit.Uni(
+            with: compiler,
+            to: format.output,
+            slotCount: format.slot,
+            scale: .one,
+            name: shaderName
+        )
+        return { cursor, commandBuffer, target in
+            blit.render(
+                to: target,
+                with: commandBuffer,
+                primary: generator(cursor, commandBuffer),
+                slot: cursor.slot
+            )
         }
     }
 }
 extension MTL {
     public protocol Article: Artwork {
-        func callAsFunction(on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void)
+        func callAsFunction(on queue: MTL4CommandQueue, using compiler: MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void)
     }
 }
 extension MTL.Article {
-    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
-        switch try callAsFunction(on: queue, with: events) {
+    public func callAsFunction(as format: Format, on queue: MTL4CommandQueue, using compiler: MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, MTL4CommandBuffer, MTLTexture) -> Void {
+        switch try callAsFunction(on: queue, using: compiler, with: events) {
         case (let clear, let color):
             {
                 let descriptor = MTL4RenderPassDescriptor()
@@ -105,7 +146,7 @@ extension MTL.Article {
     }
 }
 extension MTLClearColor: MTL.Article {
-    public func callAsFunction(on queue: MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void) {
+    public func callAsFunction(on queue: MTL4CommandQueue, using compiler: MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, MTL4RenderCommandEncoder) -> Void) {
         (self, { cursor, encoder in })
     }
 }

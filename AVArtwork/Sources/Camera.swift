@@ -20,6 +20,7 @@
 @preconcurrency import let CoreVideo.kCVPixelFormatType_32BGRA
 @preconcurrency import typealias CoreVideo.CVBuffer
 import Signal
+import Synchronization
 @preconcurrency import CoreImage
 import Artwork
 import CIArtwork
@@ -69,60 +70,100 @@ extension Camera: AVArtwork {
         cvImageBufferSubject.value
     }
 }
+private struct FrameSlotHolders: @unchecked Sendable {
+    var slots: [(CVMetalTexture?, CVMetalTexture?)]
+}
+
 extension Camera: Artwork {
-    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+    public func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, using compiler: any MTL4Compiler, with events: some Signal<(SIMD2<Float64>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
         let device = queue.device
+        let slotCount = max(1, format.slot)
         var memory: CVMetalTextureCache?
-        guard CVMetalTextureCacheCreate(kCFAllocatorDefault, .none, device, .none, &memory) == 0, let memory else {
+        guard CVMetalTextureCacheCreate(kCFAllocatorDefault, .none, device, .none, &memory) == kCVReturnSuccess,
+              let cache = memory else {
             throw Error.Output
         }
-        let compiler = try device.makeCompiler(descriptor: .init())
-        let rgb = try Blit.Uni(with: compiler, to: format.output, scale: .init(1, -1), name: "RGB2RGB")
-        let yuv = try Blit.Bi(with: compiler, to: format.output, scale: .init(1, -1), name: "YCbCr2RGB")
-        return { [cvImageBufferSubject] in
-            guard case.some(let buffer) = cvImageBufferSubject.value,
-                  case.some(let residency) = try?$1.device.makeResidencySet(descriptor: .init()) else { return }
+        let rgb = try Blit.Uni(with: compiler, to: format.output, slotCount: slotCount, scale: .init(1, -1), name: "RGB2RGB")
+        let yuv = try Blit.Bi(with: compiler, to: format.output, slotCount: slotCount, scale: .init(1, -1), name: "YCbCr2RGB")
+        let slotResidencies = try (0..<slotCount).map { _ in
+            try device.makeResidencySet(descriptor: .init())
+        }
+        let holders = Mutex(FrameSlotHolders(slots: Array(repeating: (nil, nil), count: slotCount)))
+        nonisolated(unsafe) let textureCache = cache
+        nonisolated(unsafe) let residencies = slotResidencies
+
+        return { [cvImageBufferSubject] cursor, commandBuffer, target in
+            guard let buffer = cvImageBufferSubject.value else { return }
+            let slot = ((cursor.slot % slotCount) + slotCount) % slotCount
+            let residency = residencies[slot]
+
             switch CVPixelBufferGetPixelFormatType(buffer) {
             case kCVPixelFormatType_32RGBA:
                 assert(!CVPixelBufferIsPlanar(buffer))
                 var cvMetalTexture: CVMetalTexture?
-                guard CVMetalTextureCacheCreateTextureFromImage(.none, memory, buffer, .none, .rgba8Unorm, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvMetalTexture) != kCVReturnSuccess,
-                    case.some(let texture) = cvMetalTexture.flatMap(CVMetalTextureGetTexture) else { return }
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                    .none, textureCache, buffer, .none, .rgba8Unorm,
+                    CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvMetalTexture
+                ) == kCVReturnSuccess,
+                let cvTex = cvMetalTexture,
+                let texture = CVMetalTextureGetTexture(cvTex) else { return }
+                holders.withLock { $0.slots[slot] = (cvTex, nil) }
+                residency.removeAllAllocations()
                 residency.addAllocation(texture)
                 residency.commit()
-                $1.useResidencySet(residency)
-                rgb.render(to: $2, with: $1, primary: texture)
-            case kCVPixelFormatType_32BGRA:
+                commandBuffer.useResidencySet(residency)
+                rgb.render(to: target, with: commandBuffer, primary: texture, slot: slot)
+
+            case kCVPixelBufferPixelFormatType_32BGRA_compat:
                 assert(!CVPixelBufferIsPlanar(buffer))
                 var cvMetalTexture: CVMetalTexture?
-                guard CVMetalTextureCacheCreateTextureFromImage(.none, memory, buffer, .none, .bgra8Unorm, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvMetalTexture) != kCVReturnSuccess,
-                    case.some(let texture) = cvMetalTexture.flatMap(CVMetalTextureGetTexture) else { return }
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                    .none, textureCache, buffer, .none, .bgra8Unorm,
+                    CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvMetalTexture
+                ) == kCVReturnSuccess,
+                let cvTex = cvMetalTexture,
+                let texture = CVMetalTextureGetTexture(cvTex) else { return }
+                holders.withLock { $0.slots[slot] = (cvTex, nil) }
+                residency.removeAllAllocations()
                 residency.addAllocation(texture)
                 residency.commit()
-                $1.useResidencySet(residency)
-                rgb.render(to: $2, with: $1, primary: texture)
+                commandBuffer.useResidencySet(residency)
+                rgb.render(to: target, with: commandBuffer, primary: texture, slot: slot)
+
             case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
                 assert(CVPixelBufferIsPlanar(buffer))
                 assert(CVPixelBufferGetPlaneCount(buffer) == 2)
-                var Y: CVMetalTexture?
-                var C: CVMetalTexture?
-                guard
-                    CVMetalTextureCacheCreateTextureFromImage(.none, memory, buffer, .none, .r8Unorm, CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0), 0, &Y) == kCVReturnSuccess,
-                    CVMetalTextureCacheCreateTextureFromImage(.none, memory, buffer, .none, .rg8Unorm, CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1), 1, &C) == kCVReturnSuccess,
-                    case.some(let Y) = Y.flatMap(CVMetalTextureGetTexture),
-                    case.some(let C) = C.flatMap(CVMetalTextureGetTexture) else {
+                var yPlane: CVMetalTexture?
+                var cPlane: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                    .none, textureCache, buffer, .none, .r8Unorm,
+                    CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0), 0, &yPlane
+                ) == kCVReturnSuccess,
+                CVMetalTextureCacheCreateTextureFromImage(
+                    .none, textureCache, buffer, .none, .rg8Unorm,
+                    CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1), 1, &cPlane
+                ) == kCVReturnSuccess,
+                let cvY = yPlane,
+                let cvC = cPlane,
+                let texY = CVMetalTextureGetTexture(cvY),
+                let texC = CVMetalTextureGetTexture(cvC) else {
                     return
                 }
-                residency.addAllocations([Y, C])
+                holders.withLock { $0.slots[slot] = (cvY, cvC) }
+                residency.removeAllAllocations()
+                residency.addAllocations([texY, texC])
                 residency.commit()
-                $1.useResidencySet(residency)
-                yuv.render(to: $2, with: $1, primary: Y, secondary: C)
+                commandBuffer.useResidencySet(residency)
+                yuv.render(to: target, with: commandBuffer, primary: texY, secondary: texC, slot: slot)
+
             default:
                 break
             }
         }
     }
 }
+
+private let kCVPixelBufferPixelFormatType_32BGRA_compat = kCVPixelFormatType_32BGRA
 //extension Camera: CVImageSource {
 //    @inlinable
 //    public var cvImage: Optional<CVImageBuffer> {

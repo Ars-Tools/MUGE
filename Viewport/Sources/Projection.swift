@@ -59,21 +59,25 @@ public enum OrbitCamera {
     }
 
     private static func perspectiveRHZO(fovYRadians: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
-        let ys = 1.0 / tan(fovYRadians * 0.5)
+        let clampedFOV = min(max(fovYRadians, 0.01), .pi - 0.01)
+        let n = max(1e-4, nearZ)
+        let f = max(n + 1e-3, farZ)
+        let ys = 1.0 / tan(clampedFOV * 0.5)
         let xs = ys / max(0.05, aspect)
-        let zs = farZ / (nearZ - farZ)
+        let zs = f / (n - f)
         return simd_float4x4(
             SIMD4<Float>(xs, 0.0, 0.0, 0.0),
             SIMD4<Float>(0.0, ys, 0.0, 0.0),
             SIMD4<Float>(0.0, 0.0, zs, -1.0),
-            SIMD4<Float>(0.0, 0.0, nearZ * zs, 0.0)
+            SIMD4<Float>(0.0, 0.0, n * zs, 0.0)
         )
     }
 
     private static func orthoRHZO(width: Float, height: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
-        let xs = 2.0 / width
-        let ys = 2.0 / height
-        let zs = 1.0 / (nearZ - farZ)
+        let f = max(nearZ + 1e-3, farZ)
+        let xs = 2.0 / max(1e-4, width)
+        let ys = 2.0 / max(1e-4, height)
+        let zs = 1.0 / (nearZ - f)
         let tz = nearZ * zs
         return simd_float4x4(
             SIMD4<Float>(xs, 0.0, 0.0, 0.0),
@@ -100,6 +104,8 @@ public struct ViewportProjection: Sendable {
                        y: size.height * CGFloat(1 - clip.y / clip.w) / 2)
     }
 
+    /// Returns `(nearWorldPoint, nearToFarVector)` for `screen` in viewport point coordinates.
+    /// Note: the second element spans from the `near` clip plane (`t = 0`) to the `far` clip plane (`t = 1`).
     public func ray(at screen: CGPoint) -> (SIMD3<Double>, SIMD3<Double>)? {
         guard size.width > 0, size.height > 0 else { return nil }
         let inverse = matrix.inverse
@@ -123,14 +129,27 @@ public struct ViewportProjection: Sendable {
 
     public func height(from position: SIMD3<Double>, translation: CGFloat) -> Double {
         let origin = matrix * SIMD4<Float>(SIMD3<Float>(position), 1)
+        guard abs(origin.w) > 1e-6 else { return position.z }
+
+        let invW = 1.0 / origin.w
+        let ndcY = origin.y * invW
+        let c0 = matrix.columns.0
+        let c1 = matrix.columns.1
         let vertical = matrix.columns.2
-        let slope = vertical.y - origin.y * vertical.w / origin.w
+
+        let jx = (c0.y - ndcY * c0.w) * invW
+        let jy = (c1.y - ndcY * c1.w) * invW
+        let jz = (vertical.y - ndcY * vertical.w) * invW
+        let jRef = (jx * jx + jy * jy + jz * jz).squareRoot()
+        guard jRef > 1e-9, jRef.isFinite else { return position.z }
+
         let offset = Float(2 * translation / max(1, size.height))
-        let denominator = slope + offset * vertical.w
-        guard slope > 0.35 * origin.w, denominator > 0.01 else {
-            return position.z - Double(offset)
-        }
-        return position.z - Double(offset * origin.w / denominator)
+        let ndcDenom = jz + offset * vertical.w * invW
+        let minFloor = 0.15 * jRef
+        let effectiveDenom = max(ndcDenom, minFloor)
+        let deltaZ = Double(-offset / effectiveDenom)
+        guard deltaZ.isFinite else { return position.z }
+        return position.z + deltaZ
     }
 
 }

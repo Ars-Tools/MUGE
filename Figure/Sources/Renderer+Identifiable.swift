@@ -6,12 +6,17 @@
 //
 import Artwork
 import class Dispatch.DispatchQueue
-import simd
-import Synchronization
 import Signal
+import Synchronization
+import simd
+
+private struct PickTextureBox: @unchecked Sendable {
+    var texture: any MTLTexture
+}
+
 extension Renderer {
     @usableFromInline
-    struct Identifiable<Elements: Collection<Shape> & Sendable>: Sendable where Elements.Index: Strideable, Elements.Index.Stride: BinaryInteger {
+    struct Identifiable<Elements: Collection<any Shape> & Sendable>: Sendable where Elements.Index: Strideable, Elements.Index.Stride: BinaryInteger {
         @usableFromInline let queue: DispatchQueue
         @usableFromInline let clear: MTLClearColor
         @usableFromInline let color: SIMD4<Float32>
@@ -19,46 +24,72 @@ extension Renderer {
         @usableFromInline let dispatch: @Sendable (Elements.Index, SIMD2<Float64>, GestureEvent) -> Void
     }
 }
+
 extension Renderer.Identifiable: Artwork {
     @usableFromInline
-    func callAsFunction(as format: Format, on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
-        let device = queue.device
-        let compiler = try device.defaultCompiler()
-        let residency = try device.makeResidencySet(descriptor: .init())
-        let heap: MTLHeap
-        do {
-            let descriptor = MTLHeapDescriptor()
-            descriptor.storageMode = .shared
-            descriptor.size = [
-                device.heapBufferSizeAndAlign(length: elements.count * MemoryLayout<UInt32>.stride),
-                device.heapBufferSizeAndAlign(length: MemoryLayout<SIMD4<Float32>>.stride)
-            ].reduce(0) {
-                $0 + ( ( $1.size - 1 ) / $1.align + 1 ) * $1.align
+    func callAsFunction(
+        as format: Format,
+        on queue: any MTL4CommandQueue,
+        using compiler: any MTL4Compiler,
+        with events: some Signal<(SIMD2<Double>, GestureEvent)>
+    ) throws -> @Sendable (Cursor, any MTL4CommandBuffer, any MTLTexture) -> Void {
+        let clearColor = clear
+        guard !elements.isEmpty else {
+            return { _, command, target in
+                let descriptor = MTL4RenderPassDescriptor()
+                descriptor.colorAttachments[0].texture = target
+                descriptor.colorAttachments[0].clearColor = clearColor
+                descriptor.colorAttachments[0].loadAction = .clear
+                descriptor.colorAttachments[0].storeAction = .store
+                if let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) {
+                    encoder.endEncoding()
+                }
             }
-            heap = device.makeHeap(descriptor: descriptor).unsafelyUnwrapped
         }
-        residency.addAllocation(heap)
-        let element: MTLBuffer
-        do {
-            element = heap.makeBuffer(length: elements.count * MemoryLayout<UInt32>.stride).unsafelyUnwrapped
-            let buffer = UnsafeMutableRawBufferPointer(start: element.contents(), count: element.length).assumingMemoryBound(to: UInt32.self)
-            let finish = buffer.initialize(from: 1...).index
-            assert(finish == buffer.endIndex)
+
+        let device = queue.device
+        let slotCount = max(1, format.slot)
+        let elementByteLength = max(MemoryLayout<UInt32>.stride, elements.count * MemoryLayout<UInt32>.stride)
+        let uniformByteLength = MemoryLayout<SIMD4<Float32>>.stride
+
+        let heapDesc = MTLHeapDescriptor()
+        heapDesc.storageMode = .shared
+        heapDesc.size = [
+            device.heapBufferSizeAndAlign(length: elementByteLength),
+            device.heapBufferSizeAndAlign(length: uniformByteLength),
+        ].reduce(0) { acc, req in
+            let align = max(1, req.align)
+            let aligned = ((max(1, req.size) + align - 1) / align) * align
+            return acc + aligned
         }
-        residency.addAllocation(element)
-        let uniform: MTLBuffer
-        do {
-            uniform = heap.makeBuffer(length: MemoryLayout<SIMD4<Float32>>.size).unsafelyUnwrapped
-            uniform.contents().storeBytes(of: color, as: SIMD4<Float32>.self)
+        guard let heap = device.makeHeap(descriptor: heapDesc),
+              let element = heap.makeBuffer(length: elementByteLength),
+              let uniform = heap.makeBuffer(length: uniformByteLength) else {
+            throw Triangle.Error.noBufferAllocated
         }
-        residency.addAllocation(uniform)
-        let arguments = try unsafeBitCast(repeatElement(MTL4ArgumentTableDescriptor(maxBufferCount: 2), count: elements.count).map(device.makeArgumentTable(descriptor:)), to: Array<MTL4ArgumentTable & Sendable>.self)
-        for (index, argument) in arguments.enumerated() {
-            argument.setAddress(uniform.gpuAddress, index: 0)
-            argument.setAddress(element.gpuAddress + .init(index * MemoryLayout<UInt32>.stride), index: 1)
+
+        let ids = UnsafeMutableRawBufferPointer(start: element.contents(), count: element.length)
+            .assumingMemoryBound(to: UInt32.self)
+        for i in 0..<elements.count {
+            ids[i] = UInt32(i + 1)
         }
-        residency.commit()
-        queue.addResidencySet(residency)
+        uniform.contents().storeBytes(of: color, as: SIMD4<Float32>.self)
+
+        let lease = try QueueResidencyLease(
+            device: device,
+            queue: queue,
+            allocations: [heap, element, uniform]
+        )
+
+        var builtTables: [any MTL4ArgumentTable] = []
+        builtTables.reserveCapacity(elements.count)
+        for index in 0..<elements.count {
+            let arg = try device.makeArgumentTable(descriptor: .init(maxBufferCount: 2))
+            arg.setAddress(uniform.gpuAddress, index: 0)
+            arg.setAddress(element.gpuAddress + UInt64(index * MemoryLayout<UInt32>.stride), index: 1)
+            builtTables.append(arg)
+        }
+
         let functionDescriptor = MTL4LibraryFunctionDescriptor()
         functionDescriptor.name = "identifiable_fs_with_color"
         functionDescriptor.library = try device.defaultLibrary(package: .module)
@@ -71,93 +102,105 @@ extension Renderer.Identifiable: Artwork {
             descriptor.fragmentFunctionDescriptor = functionDescriptor
             return try $0.callAsFunction(for: descriptor, with: compiler)
         }
-        let texture: Mutex<MTLTexture>
-        do {
-            let descriptor = MTLTextureDescriptor()
-            descriptor.width = 1
-            descriptor.height = 1
-            descriptor.textureType = .type2DArray
-            descriptor.arrayLength = format.slot
-            descriptor.pixelFormat = .r32Uint
-            descriptor.storageMode = .shared
-            descriptor.usage = .renderTarget
-            switch device.makeTexture(descriptor: descriptor) {
-            case.some(let allocated):
-                texture = .init(allocated)
-            case.none:
-                fatalError()
-            }
+
+        let initialDesc = MTLTextureDescriptor()
+        initialDesc.width = 1
+        initialDesc.height = 1
+        initialDesc.textureType = .type2DArray
+        initialDesc.arrayLength = slotCount
+        initialDesc.pixelFormat = .r32Uint
+        initialDesc.storageMode = .shared
+        initialDesc.usage = .renderTarget
+        guard let initialTexture = device.makeTexture(descriptor: initialDesc) else {
+            throw Triangle.Error.noBufferAllocated
         }
-        let oneshot = try unsafeBitCast(repeatElement(MTLResidencySetDescriptor(), count: format.slot).map(device.makeResidencySet(descriptor:)), to: Array<MTLResidencySet & Sendable>.self)
+        let textureBox = Mutex(PickTextureBox(texture: initialTexture))
+        let slotResidencies = try (0..<slotCount).map { _ in
+            try device.makeResidencySet(descriptor: .init())
+        }
+
         let dispatchQueue = self.queue
-        let subscription = events.sink { [format, elements, dispatch, dispatchQueue] pt, gesture in
+        let signalEvent = format.signal
+        let elementsCopy = self.elements
+        let dispatchCopy = self.dispatch
+        let subscription = events.sink { pt, gesture in
             dispatchQueue.async {
-                let texture = texture.withLock(\.self)
-                let size = SIMD2<Int>(texture.width, texture.height)
-                let origin = SIMD2<Int>(clamp(pt * .init(size), min: .init(repeating: 0.0), max: .init(size &- 1)))
-                let id = withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 1) {
-                    $0.baseAddress.map {
-                        texture.getBytes($0,
-                                         bytesPerRow: MemoryLayout<UInt32>.stride,
-                                         bytesPerImage: MemoryLayout<UInt32>.stride,
-                                         from: .init(origin: .init(x: origin.x,
-                                                                   y: origin.y,
-                                                                   z: 0),
-                                                     size: .init(width: 1, height: 1, depth: 1)),
-                                         mipmapLevel: 0,
-                                         slice: .init(format.signal.signaledValue) % texture.arrayLength)
-                        return $0.pointee
-                    }
+                let completed = signalEvent.signaledValue
+                guard completed > 0 else { return }
+                let tex = textureBox.withLock(\.texture)
+                let w = tex.width
+                let h = tex.height
+                guard w > 0, h > 0 else { return }
+
+                // Gesture coordinates use bottom-up Y in [0, 1]; Metal textures use top-down Y.
+                let px = min(max(Int((pt.x * Double(w)).rounded(.down)), 0), w - 1)
+                let py = min(max(Int(((1.0 - pt.y) * Double(h)).rounded(.down)), 0), h - 1)
+                let slice = Int((completed - 1) % UInt64(tex.arrayLength))
+
+                var pickedID: UInt32 = 0
+                tex.getBytes(
+                    &pickedID,
+                    bytesPerRow: MemoryLayout<UInt32>.stride,
+                    bytesPerImage: MemoryLayout<UInt32>.stride,
+                    from: MTLRegion(origin: MTLOrigin(x: px, y: py, z: 0), size: MTLSize(width: 1, height: 1, depth: 1)),
+                    mipmapLevel: 0,
+                    slice: slice
+                )
+                guard pickedID > 0,
+                      let offset = Elements.Index.Stride(exactly: pickedID - 1) else {
+                    return
                 }
-                switch id.flatMap(Elements.Index.Stride.init(exactly:)).map(elements.startIndex.advanced(by: -1).advanced(by:)) {
-                case.some(let index) where elements.indices.contains(index):
-                    dispatch(index, pt, gesture)
-                case.some,.none:
-                    break
+                let index = elementsCopy.startIndex.advanced(by: offset)
+                if elementsCopy.indices.contains(index) {
+                    dispatchCopy(index, pt, gesture)
                 }
             }
         }
-        return { [clear, arguments, subscription] cursor, command, target in
-            let texture = texture.withLock {
-                assert($0.pixelFormat == .r32Uint)
-                if $0.width == target.width, $0.height == target.height {
-                    return unsafeBitCast($0, to: (MTLTexture & Sendable).self)
-                } else {
-                    let descriptor = MTLTextureDescriptor.init()
-                    descriptor.width = target.width
-                    descriptor.height = target.height
-                    descriptor.textureType = .type2DArray
-                    descriptor.arrayLength = format.slot
-                    descriptor.pixelFormat = .r32Uint
-                    descriptor.storageMode = .shared
-                    descriptor.usage = .renderTarget
-                    let allocated = command.device.makeTexture(descriptor: descriptor).unsafelyUnwrapped
-                    $0 = allocated
-                    return unsafeBitCast(allocated, to: (MTLTexture & Sendable).self)
+
+        nonisolated(unsafe) let tables = builtTables
+        nonisolated(unsafe) let residencies = slotResidencies
+
+        return { [lease, pipelines, subscription] cursor, command, target in
+            _ = (lease, subscription)
+            let slot = ((cursor.slot % slotCount) + slotCount) % slotCount
+            let tex = textureBox.withLock { box -> any MTLTexture in
+                if box.texture.width == target.width && box.texture.height == target.height {
+                    return box.texture
                 }
+                let desc = MTLTextureDescriptor()
+                desc.width = max(1, target.width)
+                desc.height = max(1, target.height)
+                desc.textureType = .type2DArray
+                desc.arrayLength = slotCount
+                desc.pixelFormat = .r32Uint
+                desc.storageMode = .shared
+                desc.usage = .renderTarget
+                if let allocated = command.device.makeTexture(descriptor: desc) {
+                    box.texture = allocated
+                }
+                return box.texture
             }
-            assert(oneshot.indices ~= cursor.slot)
-            let oneshot = oneshot[cursor.slot]
-            oneshot.removeAllAllocations()
-            oneshot.addAllocation(texture)
-            oneshot.commit()
-            command.useResidencySet(oneshot)
-            let descriptor = withExtendedLifetime(subscription, MTL4RenderPassDescriptor.init)
+
+            let slotResidency = residencies[slot]
+            slotResidency.removeAllAllocations()
+            slotResidency.addAllocation(tex)
+            slotResidency.commit()
+            command.useResidencySet(slotResidency)
+
+            let descriptor = MTL4RenderPassDescriptor()
             descriptor.colorAttachments[0].texture = target
-            descriptor.colorAttachments[0].clearColor = clear
+            descriptor.colorAttachments[0].clearColor = clearColor
             descriptor.colorAttachments[0].loadAction = .clear
             descriptor.colorAttachments[0].storeAction = .store
-            descriptor.colorAttachments[1].texture = texture
-            descriptor.colorAttachments[1].slice = cursor.slot
+            descriptor.colorAttachments[1].texture = tex
+            descriptor.colorAttachments[1].slice = slot
             descriptor.colorAttachments[1].clearColor = .init()
             descriptor.colorAttachments[1].loadAction = .clear
             descriptor.colorAttachments[1].storeAction = .store
-            assert(cursor.slot < texture.arrayLength)
-            if case.some(let encoder) = command.makeRenderCommandEncoder(descriptor: descriptor) {
-                defer {
-                    encoder.endEncoding()
-                }
-                for (argument, pipeline) in zip(arguments, pipelines) {
+
+            if let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) {
+                defer { encoder.endEncoding() }
+                for (argument, pipeline) in zip(tables, pipelines) {
                     encoder.setArgumentTable(argument, stages: .fragment)
                     pipeline(encoder)
                 }
@@ -165,12 +208,20 @@ extension Renderer.Identifiable: Artwork {
         }
     }
 }
+
 extension Collection where Self: Sendable, Element == any Shape, Index: Strideable, Index.Stride: BinaryInteger {
-    public func artwork(clear: MTLClearColor, color: SIMD4<some BinaryFloatingPoint>, on queue: DispatchQueue = .global(), handlers: @Sendable @escaping (Index, SIMD2<Float64>, GestureEvent) -> Void) -> some Artwork {
-        Renderer.Identifiable(queue: queue,
-                              clear: clear,
-                              color: .init(color),
-                              elements: self,
-                              dispatch: handlers)
+    public func artwork(
+        clear: MTLClearColor,
+        color: SIMD4<some BinaryFloatingPoint>,
+        on queue: DispatchQueue = .global(),
+        handlers: @Sendable @escaping (Index, SIMD2<Float64>, GestureEvent) -> Void
+    ) -> some Artwork {
+        Renderer.Identifiable(
+            queue: queue,
+            clear: clear,
+            color: .init(color),
+            elements: self,
+            dispatch: handlers
+        )
     }
 }

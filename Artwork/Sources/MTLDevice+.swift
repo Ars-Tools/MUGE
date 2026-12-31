@@ -8,8 +8,6 @@
 @preconcurrency import simd
 import typealias Synchronization.Mutex
 @usableFromInline
-let compiler: Mutex<Dictionary<DeviceResource<MTL4CompilerDescriptor>, MTL4Compiler>> = .init(.init())
-@usableFromInline
 let library: Mutex<Dictionary<DeviceResource<String>, MTLLibrary>> = .init(.init())
 @usableFromInline
 struct DeviceResource<Secondary: Hashable>: Hashable {
@@ -17,16 +15,12 @@ struct DeviceResource<Secondary: Hashable>: Hashable {
     @usableFromInline let secondary: Secondary
 }
 extension MTLDevice {
+    /// Creates a transient `MTL4Compiler` honoring `descriptor` without retaining it globally.
+    /// Prefer reusing a single scoped compiler across an initialization pass via
+    /// `Metal4Context.withCompiler(for:descriptor:_:)` and `Artwork.callAsFunction(as:on:using:with:)`.
+    @available(*, deprecated, message: "Create a transient compiler per initialization scope (e.g. Metal4Context.withCompiler) and pass it via `using:` instead of relying on defaultCompiler().")
     public func defaultCompiler(descriptor: MTL4CompilerDescriptor = .init()) throws -> MTL4Compiler {
-        try compiler.withLock {
-            if case.some(let compiler) = $0[.init(primary: .init(self), secondary: descriptor)] {
-                return compiler
-            } else {
-                let compiler = try makeCompiler(descriptor: .init())
-                $0.updateValue(compiler, forKey: .init(primary: .init(self), secondary: descriptor))
-                return compiler
-            }
-        }
+        try makeCompiler(descriptor: descriptor)
     }
     public func defaultLibrary(package bundle: Bundle = .main) throws -> MTLLibrary {
         try library.withLock {
@@ -39,20 +33,4 @@ extension MTLDevice {
             }
         }
     }
-//    @inlinable
-//    public var defaultLibrary: MTLLibrary {
-//        get throws {
-//            try library.withLock {
-//                switch $0[.init(self)] {
-//                case.some(let library):
-//                    return library
-//                case.none:
-//                    let library = try makeDefaultLibrary(bundle: .module)
-//                    $0.updateValue(library, forKey: .init(self))
-//                    return library
-//                }
-//            }
-//        }
-//    }
 }
-extension Array: Sendable where Element: MTL4ArgumentTable {}

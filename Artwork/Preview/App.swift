@@ -88,10 +88,9 @@ extension Visualise.AxesXY {
     }
 }
 extension Visualise.AxesXY: MTL.Article {
-    public func callAsFunction(on queue: any MTL4CommandQueue, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, any MTL4RenderCommandEncoder) -> Void) {
+    public func callAsFunction(on queue: any MTL4CommandQueue, using compiler: any MTL4Compiler, with events: some Signal<(SIMD2<Double>, GestureEvent)>) throws -> (MTLClearColor, @Sendable (Cursor, any MTL4RenderCommandEncoder) -> Void) {
         let device = queue.device
         let library = try device.defaultLibrary(package: .module)
-        let compiler = try device.defaultCompiler()
         let xaxisDescriptor = MTL4MeshRenderPipelineDescriptor()
         xaxisDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         do {
@@ -136,13 +135,17 @@ extension Visualise.AxesXY: MTL.Article {
         residency.addAllocation(xb)
         residency.commit()
         queue.addResidencySet(residency)
+        nonisolated(unsafe) let retainedBuffer = xb
+        nonisolated(unsafe) let retainedResidency = residency
+        nonisolated(unsafe) let retainedTable = xc
         
-        return (.init(), {
-            $1.setRenderPipelineState(xk)
-            $1.setArgumentTable(xc, stages: .mesh)
-            $1.drawMeshThreadgroups(threadgroupsPerGrid: .init(width: 1, height: 1, depth: 1),
-                                    threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
-                                    threadsPerMeshThreadgroup: .init(width: 64, height: 1, depth: 1))
+        return (.init(), { [xk] _, encoder in
+            _ = (retainedBuffer, retainedResidency)
+            encoder.setRenderPipelineState(xk)
+            encoder.setArgumentTable(retainedTable, stages: .mesh)
+            encoder.drawMeshThreadgroups(threadgroupsPerGrid: .init(width: 1, height: 1, depth: 1),
+                                         threadsPerObjectThreadgroup: .init(width: 1, height: 1, depth: 1),
+                                         threadsPerMeshThreadgroup: .init(width: 64, height: 1, depth: 1))
         })
     }
 }
