@@ -123,9 +123,20 @@ let package = Package(
             name: "Procedural",
             dependencies: [
                 "Artwork",
+                "Viewport",
                 .product(name: "MUCE.Signal", package: "muce"),
             ],
             path: "Procedural/Sources"
+        ),
+        .testTarget(
+            name: "ProceduralTests",
+            dependencies: [
+                "Procedural",
+                "Artwork",
+                "Viewport",
+                .product(name: "MUCE.Signal", package: "muce"),
+            ],
+            path: "Procedural/Tests"
         ),
         .target(
             name: "Visualisation",
