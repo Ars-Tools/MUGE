@@ -535,9 +535,10 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
         ]
         for name in bgNames {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let notifiedScene = note.object as? UIScene
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if let scene = note.object as? UIScene, let myScene = self.window?.windowScene, scene !== myScene {
+                    if let notifiedScene, let myScene = self.window?.windowScene, notifiedScene !== myScene {
                         return
                     }
                     self.isForeground = false
@@ -548,9 +549,10 @@ public final class MetalView<Link: DisplayLink>: MetalLayerHostView {
         }
         for name in fgNames {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let notifiedScene = note.object as? UIScene
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if let scene = note.object as? UIScene, let myScene = self.window?.windowScene, scene !== myScene {
+                    if let notifiedScene, let myScene = self.window?.windowScene, notifiedScene !== myScene {
                         return
                     }
                     self.isForeground = true
